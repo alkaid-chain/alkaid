@@ -5,6 +5,8 @@
 //!   GETBLOCKS <from_height>   -> BLOCK <hex> * n, then END
 //!   BLOCK <hex>               -> gossip push, validated on receipt
 //!   TX <hex>                  -> gossip push into mempool
+use crate::bft::{decode_vote, encode_vote, BftError, FinalityCheckpoint,
+    SignedVote, VoteKind};
 use crate::codec::*;
 use crate::crypto::{from_hex, sha256, to_hex, verify, Keypair};
 use crate::{AccountId, AcuBalance, Chain, SignedBlock, SignedTx, TxError};
@@ -23,6 +25,13 @@ pub struct Node {
     pub mempool: Vec<SignedTx>,
     pub data_dir: PathBuf,
     pub keypair: Option<Keypair>,
+    /// BFT votes this node cast (prevote on produce/accept, precommit
+    /// once a polka is seen) waiting to be gossiped by the caller /
+    /// P2P handler. Drain with `take_outbox_votes`.
+    outbox_votes: Vec<SignedVote>,
+    /// Current BFT round for the tip height (timeout-driven).
+    bft_round: u64,
+    bft_round_height: u64,
 }
 
 impl Node {
@@ -73,8 +82,16 @@ impl Node {
             }
         }
         chain.prune_blocks(10000);
-        chain.validators = validators; // rotation point: new blocks, new set
-        Ok(Node { chain, allocations, mempool: Vec::new(), data_dir, keypair })
+        chain.validators = validators.clone(); // rotation point: new blocks, new set
+        // BFT set follows the block-validator set. NOTE: rotating the
+        // set restarts finality (old-set votes no longer verify);
+        // epoch checkpoints for set changes are not implemented yet.
+        chain.bft.validators = crate::bft::BftEngine::new(validators).validators;
+        let mut node = Node { chain, allocations, mempool: Vec::new(),
+            data_dir, keypair, outbox_votes: Vec::new(),
+            bft_round: 0, bft_round_height: 0 };
+        node.replay_votes();
+        Ok(node)
     }
 
     fn persist(&mut self, sb: &SignedBlock) -> std::io::Result<()> {
@@ -117,6 +134,17 @@ impl Node {
             f.sync_all()?;
         }
         std::fs::rename(&log_tmp, self.data_dir.join("blocks.log"))?;
+        // Bound votes.log the same way: keep only retained votes
+        // (recent heights + checkpoint-forming precommits).
+        let votes_tmp = self.data_dir.join("votes.log.tmp");
+        {
+            let mut f = std::fs::File::create(&votes_tmp)?;
+            for sv in self.chain.bft.retained_votes() {
+                writeln!(f, "{}", to_hex(&encode_vote(&sv)))?;
+            }
+            f.sync_all()?;
+        }
+        std::fs::rename(&votes_tmp, self.data_dir.join("votes.log"))?;
         Ok(())
     }
 
@@ -145,6 +173,7 @@ impl Node {
         match self.chain.produce_signed_block(&kp, txs.clone()) {
             Ok(sb) => {
                 self.persist(&sb).map_err(|_| TxError::BadBlock)?;
+                self.maybe_vote();
                 Ok(sb)
             }
             Err(e) => { self.mempool = txs; Err(e) }
@@ -157,13 +186,121 @@ impl Node {
         // drop mempool txs now included / nonce-consumed
         let state = &self.chain.state;
         self.mempool.retain(|t| t.nonce >= state.nonce(&t.signer));
+        self.maybe_vote();
         Ok(())
     }
 
-    /// Slash a double-signing validator using recorded evidence.
+    // ---- BFT finality (see bft.rs) ----
+
+    fn persist_vote(&self, sv: &SignedVote) {
+        let path = self.data_dir.join("votes.log");
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                if writeln!(f, "{}", to_hex(&encode_vote(sv))).is_err()
+                    || f.sync_all().is_err() {
+                    eprintln!("warning: failed to persist BFT vote");
+                }
+            }
+            Err(e) => eprintln!("warning: cannot open votes.log: {e}"),
+        }
+    }
+
+    fn replay_votes(&mut self) {
+        let log = self.data_dir.join("votes.log");
+        if let Ok(content) = std::fs::read_to_string(&log) {
+            for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some(sv) = from_hex(line.trim()).and_then(|b| decode_vote(&b)) {
+                    // Errors ignored: duplicates/equivocations rebuild
+                    // evidence; votes from a rotated-out set are dropped.
+                    let _ = self.chain.add_vote(sv);
+                }
+            }
+        }
+    }
+
+    /// If this node is a validator and the tip is not final yet:
+    /// prevote the tip, and precommit once a polka is visible.
+    /// Cast votes are persisted and queued in the outbox for gossip.
+    fn maybe_vote(&mut self) {
+        let Some(kp) = self.keypair.clone() else { return };
+        if !self.chain.bft.is_validator(&kp.account()) { return; }
+        let h = self.chain.state.height;
+        if h == 0 || h <= self.chain.finalized_height() { return; }
+        if self.bft_round_height != h {
+            self.bft_round = 0;
+            self.bft_round_height = h;
+        }
+        let round = self.bft_round;
+        if !self.chain.bft.has_voted(&kp.account(), h, round, VoteKind::Prevote) {
+            if let Ok(sv) = self.chain.cast_prevote_tip(&kp, round) {
+                self.persist_vote(&sv);
+                self.outbox_votes.push(sv);
+            }
+        }
+        if !self.chain.bft.has_voted(&kp.account(), h, round, VoteKind::Precommit)
+            && self.chain.bft.has_polka(h, round, &self.chain.last_hash) {
+            if let Ok(sv) = self.chain.cast_precommit_tip(&kp, round) {
+                self.persist_vote(&sv);
+                self.outbox_votes.push(sv);
+            }
+        }
+    }
+
+    /// Record a peer's vote (persisted; equivocations kept as
+    /// evidence). May trigger this node's precommit into the outbox.
+    pub fn add_vote(&mut self, sv: SignedVote)
+        -> Result<Option<FinalityCheckpoint>, BftError> {
+        let v = &sv.vote;
+        if self.chain.bft.seen_hash(&v.voter, v.height, v.round, v.kind)
+            != Some(v.block_hash) {
+            self.persist_vote(&sv);
+        }
+        let out = self.chain.add_vote(sv);
+        self.maybe_vote();
+        out
+    }
+
+    /// Apply a peer's finality checkpoint certificate.
+    pub fn apply_checkpoint(&mut self, cp: &FinalityCheckpoint)
+        -> Result<Option<FinalityCheckpoint>, BftError> {
+        for sv in &cp.precommits {
+            let v = &sv.vote;
+            if self.chain.bft.seen_hash(&v.voter, v.height, v.round, v.kind)
+                != Some(v.block_hash) {
+                self.persist_vote(sv);
+            }
+        }
+        let out = self.chain.apply_checkpoint(cp);
+        self.maybe_vote();
+        out
+    }
+
+    /// Timeout for the current tip: advance the BFT round and
+    /// re-prevote (e.g. after syncing to a different fork, or when
+    /// the previous round split without a polka).
+    pub fn bft_timeout(&mut self) -> u64 {
+        let h = self.chain.state.height;
+        if h > 0 && h > self.chain.finalized_height() {
+            if self.bft_round_height != h {
+                self.bft_round = 0;
+                self.bft_round_height = h;
+            }
+            self.bft_round += 1;
+            self.maybe_vote();
+        }
+        self.bft_round
+    }
+
+    pub fn take_outbox_votes(&mut self) -> Vec<SignedVote> {
+        std::mem::take(&mut self.outbox_votes)
+    }
+
+    /// Slash a double-signing validator using recorded evidence
+    /// (block double-sign or BFT vote equivocation).
     /// Returns slash tx to include in a validator-signed block.
     pub fn double_sign_slash_tx(&self, validator: &AccountId, amount: AcuBalance) -> Option<crate::Tx> {
-        if self.chain.evidence.iter().any(|(v, _, _, _)| v == validator) {
+        if self.chain.evidence.iter().any(|(v, _, _, _)| v == validator)
+            || self.chain.bft.equivocations.iter().any(|e| &e.voter == validator) {
             Some(crate::Tx::Slash { who: *validator, amount })
         } else { None }
     }
@@ -452,7 +589,23 @@ fn handle_conn(stream: TcpStream, node: SharedNode) {
             }
             ["BLOCK", hex] => {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
-                    let _ = node.lock().unwrap().accept(sb);
+                    let mut n = node.lock().unwrap();
+                    let _ = n.accept(sb);
+                    // Reply with our prevote/precommit on this conn.
+                    for sv in n.take_outbox_votes() {
+                        let _ = writeln!(writer, "VOTE {}", to_hex(&encode_vote(&sv)));
+                    }
+                    let _ = writeln!(writer, "ENDVOTES");
+                }
+            }
+            ["VOTE", hex] => {
+                if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
+                    let mut n = node.lock().unwrap();
+                    let _ = n.add_vote(sv);
+                    for out in n.take_outbox_votes() {
+                        let _ = writeln!(writer, "VOTE {}", to_hex(&encode_vote(&out)));
+                    }
+                    let _ = writeln!(writer, "ENDVOTES");
                 }
             }
             ["TX", hex] => {
@@ -523,9 +676,23 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
                     last_height = sb.block.height;
                     page_blocks += 1;
-                    let _ = node.lock().unwrap().accept(sb);
+                    let mut n = node.lock().unwrap();
+                    let _ = n.accept(sb);
+                    for sv in n.take_outbox_votes() {
+                        let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&sv)));
+                    }
                 }
             }
+            ["VOTE", hex] => {
+                if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
+                    let mut n = node.lock().unwrap();
+                    let _ = n.add_vote(sv);
+                    for out in n.take_outbox_votes() {
+                        let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&out)));
+                    }
+                }
+            }
+            ["ENDVOTES"] => continue,
             ["END"] => {
                 // M2 paging: full page -> request next page.
                 if page_blocks >= P2P_PAGE && last_height > 0 {
@@ -541,13 +708,45 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn gossip_block(addr: &str, sb: &SignedBlock) -> std::io::Result<()> {
+/// Read VOTE replies until ENDVOTES/EOF/timeout. The peer replies
+/// with votes it cast in response (prevote on block accept,
+/// precommit on polka); the caller must feed them to its own node
+/// and/or forward them, otherwise they are lost.
+fn read_vote_replies(s: &TcpStream) -> Vec<SignedVote> {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut reader = BufReader::new(match s.try_clone() {
+        Ok(c) => c, Err(_) => return Vec::new() });
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        if !read_capped(&mut reader, &mut line) { break; }
+        let parts: Vec<&str> = line.trim().splitn(2, ' ').collect();
+        match parts.as_slice() {
+            ["VOTE", hex] => {
+                if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
+                    out.push(sv);
+                }
+            }
+            ["ENDVOTES"] => break,
+            _ => break,
+        }
+    }
+    out
+}
+
+pub fn gossip_block(addr: &str, sb: &SignedBlock) -> std::io::Result<Vec<SignedVote>> {
     let mut s = TcpStream::connect(addr)?;
-    writeln!(s, "BLOCK {}", to_hex(&encode_signed_block(sb)))
+    writeln!(s, "BLOCK {}", to_hex(&encode_signed_block(sb)))?;
+    Ok(read_vote_replies(&s))
 }
 pub fn gossip_tx(addr: &str, stx: &SignedTx) -> std::io::Result<()> {
     let mut s = TcpStream::connect(addr)?;
     writeln!(s, "TX {}", to_hex(&encode_signed_tx(stx)))
+}
+pub fn gossip_vote(addr: &str, sv: &SignedVote) -> std::io::Result<Vec<SignedVote>> {
+    let mut s = TcpStream::connect(addr)?;
+    writeln!(s, "VOTE {}", to_hex(&encode_vote(sv)))?;
+    Ok(read_vote_replies(&s))
 }
 
 #[allow(dead_code)]

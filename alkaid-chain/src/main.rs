@@ -1,5 +1,5 @@
 use alkaid_chain::crypto::{to_hex, Keypair};
-use alkaid_chain::node::{serve_p2p, sync_with_peer, Node};
+use alkaid_chain::node::{gossip_block, gossip_vote, serve_p2p, sync_with_peer, Node};
 use alkaid_chain::rpc::serve_rpc;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -59,12 +59,40 @@ fn run_node(args: &[String]) {
     }
     if let Some(ms) = arg(args, "--block-ms") {
         // FLOP-style 1s blocks: validator produces on interval when due.
+        // Produced blocks and BFT votes (prevote/precommit outbox) are
+        // gossiped to --peer when given; without a peer, peers pull via
+        // HELLO/GETBLOCKS sync as before.
         let n = shared.clone();
+        let peer = arg(args, "--peer");
         let interval: u64 = ms.parse().unwrap_or(1000);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(interval));
-            let mut node = n.lock().unwrap();
-            let _ = node.produce(); // NotValidator when not our turn: ignored
+            let (block, votes) = {
+                let mut node = n.lock().unwrap();
+                let block = node.produce().ok(); // NotValidator when not our turn
+                (block, node.take_outbox_votes())
+            };
+            if let Some(peer) = &peer {
+                // Gossip block + votes; peers reply with votes they
+                // cast in response. Feed replies into our node and
+                // forward any votes that triggers (bounded rounds).
+                let mut pending = votes;
+                if let Some(sb) = &block {
+                    if let Ok(replies) = gossip_block(peer, sb) {
+                        pending.extend(replies);
+                    }
+                }
+                for _ in 0..8 {
+                    if pending.is_empty() { break; }
+                    let mut replies = Vec::new();
+                    for sv in &pending {
+                        if let Ok(r) = gossip_vote(peer, sv) { replies.extend(r); }
+                    }
+                    let mut node = n.lock().unwrap();
+                    for sv in replies { let _ = node.add_vote(sv); }
+                    pending = node.take_outbox_votes();
+                }
+            }
         });
         println!("block production every {interval}ms");
     }

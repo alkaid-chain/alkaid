@@ -229,7 +229,7 @@ pub fn run(args: &[String]) -> i32 {
                 let r = rpc_http(&rpc, "alkaid_balance", json!({ "account": to_hex(&acct) }))?;
                 println!("account:        {}", to_hex(&acct));
                 println!("balance:        {} micro-ACU", r["balance"]);
-                println!("redeemable:     {} micro-ACU (可兑 NodeLoc 能量)", r["redeemable"]);
+                println!("redeemable:     {} micro-ACU (可赎回来源)", r["redeemable"]);
                 println!("non_redeemable: {} micro-ACU (不可兑)", r["non_redeemable"]);
                 println!("stake:          {} micro-ACU", r["stake"]);
                 Ok(())

@@ -239,7 +239,7 @@ fn faucet_disabled() {
     let stats = rpc_call("127.0.0.1:19104", "alkaid_stats", json!({})).unwrap();
     assert_eq!(stats["result"]["height"], json!(0), "{stats}");
     let orders = rpc_call("127.0.0.1:19104", "alkaid_orders", json!({})).unwrap();
-    assert_eq!(orders["result"]["reference_energy_per_acu"], json!(10), "{orders}");
+    assert!(orders["result"]["reference_energy_per_acu"].is_null(), "{orders}");
 }
 
 #[test]

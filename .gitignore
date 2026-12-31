@@ -9,3 +9,4 @@ backups/
 .alkaid-test-keys/
 *.log
 .DS_Store
+.keys/

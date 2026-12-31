@@ -14,6 +14,7 @@
 //! Networking / BFT finality / Substrate pallet wrapping come next;
 //! the state transition function here is the part that must not change.
 
+pub mod bft;
 pub mod codec;
 pub mod crypto;
 pub mod gateway;
@@ -109,12 +110,12 @@ impl AcuWorkload {
     }
 }
 
-/// Initial value anchor: 1 ACU = 10 NodeLoc community energy.
+/// Deprecated: ACU has no energy anchor; price comes from trades.
 /// Redemption is personally backed by HEXUXIU (energy transferred from
 /// his wallet; per-user/total limits TBD), so testnet ACU has value.
 /// TTB is only one possible market buyer; others may buy ACU too.
 /// `(NodeLoc energy numerator, ACU denominator)`.
-pub const NODELOC_ENERGY_PER_ACU: Option<(i64, i64)> = Some((10, 1));
+pub const NODELOC_ENERGY_PER_ACU: Option<(i64, i64)> = None;
 
 /// Hard cap on total issuance (micro-units). F* core cap is 2^62 per
 /// balance; chain-wide cap is far below that.
@@ -191,13 +192,13 @@ pub enum Tx {
     /// 来源标记（系统 tx，验证者签）：把账户中 amount 的不可兑 ACU
     /// 转为可兑（redeemable）。用途：用户真金买入 ACU 后由运营方标记，
     /// 使其订单付款能让矿工赚到可兑 ACU。创世/水龙头/系统发放默认
-    /// 不可兑，未标记的免费 ACU 永远兑不了 NodeLoc 能量。
+    /// 不可赎回，未标记的免费 ACU 永远不可赎回。
     MarkRedeemable { who: AccountId, amount: AcuBalance },
-    /// 卖单：卖家把可兑 ACU 托管挂单（价格 = 每 ACU 能量数 x1000）。
-    /// 买家链下付 NodeLoc 能量，人工确认后验证者 Fill 放行 ACU。
+    /// 卖单：卖家把可赎回 ACU 托管挂单（price_energy_milli 为历史字段名，计价单位由交易双方约定，x1000）。
+    /// 买家链下付款（通道未定），人工确认后验证者 Fill 放行 ACU。
     PlaceSellOrder { order_id: u64, seller: AccountId, amount: AcuBalance, price_energy_milli: i64 },
     CancelSellOrder { order_id: u64, seller: AccountId },
-    /// 系统 tx（验证者签）：能量付款已人工确认，托管 ACU 放给买家。
+    /// 系统 tx（验证者签）：链下付款已人工确认，托管 ACU 放给买家。
     FillSellOrder { order_id: u64, buyer: AccountId },
 }
 
@@ -215,6 +216,8 @@ pub enum TxError {
     NotValidator,
     BadBlock,
     DoubleSign,
+    /// Chain/vote conflicts with a BFT finality checkpoint (or lock).
+    FinalityConflict,
     UnknownModel,
     ModelExists,
     Unverified,
@@ -287,7 +290,7 @@ impl SignedTx {
 pub struct State {
     pub balances: BTreeMap<AccountId, AcuBalance>,
     /// 可兑子余额（balances 的子集）：只有推理赚得、或真金买入经
-    /// MarkRedeemable 标记的 ACU 可兑 NodeLoc 能量。创世分配、已关闭
+    /// MarkRedeemable 标记的 ACU 为可赎回来源。创世分配、已关闭
     /// 的水龙头、IssueReward 发放均为不可兑，转账/托管/结算按来源
     /// 比例传递不可兑属性，免费 ACU 洗不成可兑。
     pub redeemable: BTreeMap<AccountId, AcuBalance>,
@@ -792,6 +795,10 @@ pub struct Chain {
     pub blocks: Vec<SignedBlock>,
     /// Double-sign evidence: (validator, height, hash_a, hash_b).
     pub evidence: Vec<(AccountId, u64, [u8; 32], [u8; 32])>,
+    /// BFT finality gadget over `validators` (see bft.rs). Block
+    /// production/fork choice are unchanged; this only finalizes
+    /// existing blocks and forbids reorgs past a checkpoint.
+    pub bft: bft::BftEngine,
 }
 
 impl Chain {
@@ -802,13 +809,75 @@ impl Chain {
             state.credit(*who, *amount);
         }
         state.period_budget = AcuBalance::ZERO; // 测试网发行预算 B_t=0：零区块奖励、零增发，矿工收入只来自真实订单
-        Chain { state, validators, last_hash: [0u8; 32], blocks: Vec::new(), evidence: Vec::new() }
+        let bft = bft::BftEngine::new(validators.clone());
+        Chain { state, validators, last_hash: [0u8; 32], blocks: Vec::new(), evidence: Vec::new(), bft }
     }
 
     /// Restore from a state snapshot (blocks.log pruning): state and tip
     /// hash come from the snapshot; only newer blocks are replayed.
     pub fn from_snapshot(state: State, validators: Vec<AccountId>, last_hash: [u8; 32]) -> Self {
-        Chain { state, validators, last_hash, blocks: Vec::new(), evidence: Vec::new() }
+        let bft = bft::BftEngine::new(validators.clone());
+        Chain { state, validators, last_hash, blocks: Vec::new(), evidence: Vec::new(), bft }
+    }
+
+    /// Hash of the local block at `height`, if known (tip or retained
+    /// blocks; pruned heights return None).
+    pub fn block_hash_at(&self, height: u64) -> Option<[u8; 32]> {
+        if height == 0 { return None; }
+        if height == self.state.height { return Some(self.last_hash); }
+        self.blocks.iter().find(|b| b.block.height == height)
+            .map(|b| b.block.hash())
+    }
+
+    pub fn finalized_height(&self) -> u64 { self.bft.finalized_height }
+
+    /// Record a peer's finality vote; returns a checkpoint if this
+    /// vote completed a >2/3 precommit quorum advancing finality.
+    pub fn add_vote(&mut self, sv: bft::SignedVote)
+        -> Result<Option<bft::FinalityCheckpoint>, bft::BftError> {
+        self.bft.add_vote(sv)
+    }
+
+    /// Apply a peer's finality checkpoint certificate. The certificate
+    /// is verified against the validator set; if it finalizes a fork
+    /// this node is not on, finality still records it (that is the
+    /// point of BFT) and `sync_from` will then only adopt chains
+    /// matching the checkpoint.
+    pub fn apply_checkpoint(&mut self, cp: &bft::FinalityCheckpoint)
+        -> Result<Option<bft::FinalityCheckpoint>, bft::BftError> {
+        self.bft.apply_checkpoint(cp)
+    }
+
+    fn check_lock_ancestry(&self) -> Result<(), bft::BftError> {
+        // Refuse to vote for a tip that descends from a block
+        // conflicting with our precommit lock.
+        if let Some((lh, lhash, _)) = self.bft.lock() {
+            if lh < self.state.height {
+                match self.block_hash_at(lh) {
+                    Some(h) if h == lhash => {}
+                    _ => return Err(bft::BftError::Locked),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Honest prevote for the current tip.
+    pub fn cast_prevote_tip(&mut self, kp: &crypto::Keypair, round: u64)
+        -> Result<bft::SignedVote, bft::BftError> {
+        if self.state.height == 0 { return Err(bft::BftError::BadCheckpoint); }
+        self.check_lock_ancestry()?;
+        let (h, hash) = (self.state.height, self.last_hash);
+        self.bft.cast_prevote(kp, h, round, hash)
+    }
+
+    /// Honest precommit for the current tip (requires a polka).
+    pub fn cast_precommit_tip(&mut self, kp: &crypto::Keypair, round: u64)
+        -> Result<bft::SignedVote, bft::BftError> {
+        if self.state.height == 0 { return Err(bft::BftError::BadCheckpoint); }
+        self.check_lock_ancestry()?;
+        let (h, hash) = (self.state.height, self.last_hash);
+        self.bft.cast_precommit(kp, h, round, hash)
     }
 
     /// Keep only the most recent `keep` blocks in memory (older blocks
@@ -857,6 +926,18 @@ impl Chain {
     /// unless a longer chain is synced from genesis via sync_from).
     pub fn accept_block(&mut self, sb: SignedBlock) -> Result<(), TxError> {
         let b = &sb.block;
+        // Finality guard: once a checkpoint is known, never extend a
+        // local chain that conflicts with it (node must sync the
+        // certified chain instead). No-op before any checkpoint, and
+        // during block-log replay (votes replay after blocks).
+        if self.bft.finalized_height > 0
+            && self.bft.finalized_height <= self.state.height {
+            if let Some(h) = self.block_hash_at(self.bft.finalized_height) {
+                if h != self.bft.finalized_hash {
+                    return Err(TxError::FinalityConflict);
+                }
+            }
+        }
         if !sb.verify() { return Err(TxError::BadSignature); }
         if b.validator != self.expected_validator(b.height) { return Err(TxError::NotValidator); }
         if b.height <= self.state.height {
@@ -883,13 +964,51 @@ impl Chain {
     /// Adopt a longer chain (fork choice by height): replay from
     /// genesis allocations; only replaces local chain if strictly longer
     /// and fully valid.
+    ///
+    /// Finality overrides length: a candidate conflicting with any
+    /// known checkpoint (or with this node's precommit lock) is
+    /// rejected however long it is; conversely, if the local chain
+    /// conflicts with a checkpoint, a candidate matching every
+    /// checkpoint is adopted even if it is not longer, as long as it
+    /// reaches the finalized height.
     pub fn sync_from(&mut self, allocations: &[(AccountId, AcuBalance)], blocks: Vec<SignedBlock>) -> Result<bool, TxError> {
-        if (blocks.len() as u64) <= self.state.height { return Ok(false); }
+        let candidate_height = blocks.len() as u64;
+        let cand_hash = |height: u64| blocks.iter()
+            .find(|b| b.block.height == height).map(|b| b.block.hash());
+        for cp in self.bft.checkpoints.values() {
+            match cand_hash(cp.height) {
+                Some(h) if h == cp.block_hash => {}
+                _ => return Err(TxError::FinalityConflict),
+            }
+        }
+        if let Some((lh, lhash, _)) = self.bft.lock() {
+            if lh <= candidate_height {
+                match cand_hash(lh) {
+                    Some(h) if h == lhash => {}
+                    _ => return Err(TxError::FinalityConflict),
+                }
+            }
+        }
+        let local_conflicts = self.bft.checkpoints.values().any(|cp| {
+            match self.block_hash_at(cp.height) {
+                Some(h) => h != cp.block_hash,
+                None => cp.height > self.state.height,
+            }
+        });
+        if candidate_height <= self.state.height && !local_conflicts {
+            return Ok(false);
+        }
+        if candidate_height < self.bft.finalized_height {
+            return Err(TxError::FinalityConflict);
+        }
         let mut fresh = Chain::genesis(self.validators.clone(), allocations);
         for sb in blocks { fresh.accept_block(sb)?; }
         let evidence = std::mem::take(&mut self.evidence);
+        let bft = std::mem::replace(
+            &mut self.bft, bft::BftEngine::new(self.validators.clone()));
         *self = fresh;
         self.evidence = evidence;
+        self.bft = bft;
         Ok(true)
     }
 }

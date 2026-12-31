@@ -66,6 +66,9 @@ class ShardJob:
         self.audits = []          # audit outcomes
         self.cheat_events = []
         self.settlements = []
+        self.pending_auditor = None
+        self.deferred_audits = []  # records awaiting retro-audit
+        self.settle_held = False
         self.created = time.time()
         self.finished = None
         self.cond = threading.Condition()
@@ -108,7 +111,39 @@ class ShardBook:
                 old = self.miners[mid]
                 m.queue, m.done, m.cheats = old.queue, old.done, old.cheats
             self.miners[mid] = m
+            self._drain_deferred()
             return m
+
+    def _drain_deferred(self):
+        """Retro-audit deferred blocks when an auditor becomes
+        available (reference cache or a second miner). Cheat found
+        here slashes bond and cancels held settlement."""
+        for job in list(self.jobs.values()):
+            if not job.deferred_audits:
+                continue
+            still = []
+            for rec in job.deferred_audits:
+                bi = rec["block_idx"]; a, b = job.blocks[bi]
+                head = bi == len(job.blocks) - 1
+                alt = self._pick(a, b, bi == 0, head,
+                                 exclude=(rec["miner"],))
+                if alt is None and self.reference() is None:
+                    still.append(rec); continue
+                # dispatch retro-audit task to alt miner; verdict via
+                # complete(audit=True) is not usable post-job, so record
+                # task and let poll/complete_retro resolve it.
+                task = {"kind": "shard_retro_audit", "job_id": job.id,
+                        "step": rec["step"], "block_idx": bi,
+                        "layers": [a, b], "embed": bi == 0, "head": head,
+                        "bits": job.bits, "T": rec.get("T"),
+                        "expected_output_hash": rec["output_hash"],
+                        "input_b64": rec.get("input_b64"),
+                        "prev_hash": rec.get("prev_hash", "")}
+                if alt is not None:
+                    alt.queue.append(task)
+                    rec["retro_auditor"] = alt.id
+                still.append(rec)
+            job.deferred_audits = still
 
     def poll(self, mid):
         with self.lock:
@@ -195,6 +230,10 @@ class ShardBook:
             if job is None or m is None:
                 raise KeyError("unknown job or miner")
             m.last_seen = time.time()
+            if audit and job.deferred_audits:
+                return self._retro_result(job, m, step, block_idx,
+                                          output_b64, next_token,
+                                          logits_hash)
             if job.status != "running":
                 return {"accepted": False, "error": "job finished"}
             if step != job.step or block_idx != job.block_idx:
@@ -221,13 +260,21 @@ class ShardBook:
             out_hash = S.block_hash(job.prev_hash, block_idx, inp, out_bytes)
 
             if audit:
+                if job.pending_auditor is None or mid != job.pending_auditor:
+                    return {"accepted": False,
+                            "error": "auditor identity mismatch"}
                 return self._audit_result(job, m, out_hash, out_bytes)
+            if mid != job.assigned.get(block_idx):
+                return {"accepted": False,
+                        "error": "submitter is not the assigned miner"}
 
             rec = {"step": step, "block_idx": block_idx,
                    "layers": [a, b], "miner": mid, "owner": m.owner,
                    "input_hash": S.sha256_hex(inp),
                    "output_hash": out_hash,
-                   "output_bytes": len(out_bytes)}
+                   "output_bytes": len(out_bytes), "T": len(job.tokens),
+                   "input_b64": base64.b64encode(inp).decode(),
+                   "prev_hash": job.prev_hash}
             job.records.append(rec)
             m.done += 1
 
@@ -279,10 +326,17 @@ class ShardBook:
         # redundant miner audit
         alt = self._pick(a, b, bi == 0, head, exclude=(rec["miner"],))
         if alt is None:
+            # No reference cache and no second miner: do NOT pass the
+            # block as audited. Defer: settlement for this job is held
+            # until a retro-audit by a later miner covering the range
+            # (see _drain_deferred) or reference cache appears.
             job.audits.append({
                 "step": rec["step"], "block_idx": bi, "miner": rec["miner"],
-                "mode": "skipped-no-auditor", "ok": None})
+                "mode": "deferred-no-auditor", "ok": None})
+            job.deferred_audits.append(dict(rec))
+            job.settle_held = True
             return "ok"
+        job.pending_auditor = alt.id
         self._dispatch(job, audit_of=alt.id)
         return "pending"
 
@@ -296,12 +350,51 @@ class ShardBook:
             "miner": rec["miner"], "auditor": auditor.id,
             "mode": "redundant", "ok": ok})
         job.pending_audit = None
+        job.pending_auditor = None
         out_bytes0, next_token = job.pending_out
         if not ok:
             self._handle_cheat(job, rec)
             return {"accepted": True, "audit_ok": False}
         self._advance(job, out_bytes0, next_token, rec["output_hash"])
         return {"accepted": True, "audit_ok": True}
+
+    def _retro_result(self, job, auditor, step, block_idx,
+                      output_b64, next_token, logits_hash):
+        rec = next((r for r in job.deferred_audits
+                    if r["step"] == step and r["block_idx"] == block_idx),
+                   None)
+        if rec is None:
+            return {"accepted": False, "error": "no such deferred audit"}
+        if auditor.id != rec.get("retro_auditor"):
+            return {"accepted": False,
+                    "error": "retro auditor identity mismatch"}
+        head = block_idx == len(job.blocks) - 1
+        if head:
+            out_bytes = struct.pack("<q", int(next_token)) + \
+                bytes.fromhex(logits_hash)
+        else:
+            out_bytes = base64.b64decode(output_b64)
+        inp = base64.b64decode(rec["input_b64"])
+        ok = S.block_hash(rec.get("prev_hash", ""), block_idx, inp,
+                          out_bytes) == rec["output_hash"]
+        job.audits.append({"step": step, "block_idx": block_idx,
+                           "miner": rec["miner"], "auditor": auditor.id,
+                           "mode": "retro", "ok": ok})
+        job.deferred_audits.remove(rec)
+        if not ok:
+            miner = self.miners.get(rec["miner"])
+            if miner: miner.cheats += 1
+            job.cheat_events.append(
+                {"step": step, "block_idx": block_idx,
+                 "miner": rec["miner"], "owner": rec["owner"],
+                 "mode": "retro", "slashed_micro": 0})
+            job.records = [r for r in job.records
+                           if r["owner"] != rec["owner"]]
+        if not job.deferred_audits and job.settle_held:
+            job.settle_held = False
+            if job.status == "done" and job.records:
+                self._settle(job)
+        return {"accepted": True, "audit_ok": ok}
 
     def _handle_cheat(self, job, rec):
         m = self.miners[rec["miner"]]
@@ -350,7 +443,10 @@ class ShardBook:
             if job.step >= job.n_new:
                 job.status = "done"
                 job.finished = time.time()
-                self._settle(job)
+                if job.deferred_audits:
+                    job.settle_held = True  # released by retro-audit
+                else:
+                    self._settle(job)
                 with job.cond:
                     job.cond.notify_all()
                 return
@@ -377,8 +473,14 @@ class ShardBook:
         from .chain import price_micro
         total_pay = price_micro(S.MODEL_NAME, job.prompt_len, job.n_new)
         total_pay = max(total_pay, 2000 * len(per_owner))
-        for owner, layers in per_owner.items():
-            pay = max(2000, total_pay * layers // total_layers)
+        # exact split: floor shares + remainder to largest contributor;
+        # sum(pay) == total_pay always (formal invariant: settle<=escrow)
+        owners = sorted(per_owner.items(), key=lambda kv: -kv[1])
+        shares = {o: total_pay * l // total_layers for o, l in owners}
+        shares[owners[0][0]] += total_pay - sum(shares.values())
+        assert sum(shares.values()) == total_pay
+        for owner, layers in owners:
+            pay = shares[owner]
             ok = queue_shard_settlement(
                 owner, pay, job.prompt_len, job.n_new,
                 label=f"shard:{job.id}")
@@ -401,7 +503,8 @@ class ShardBook:
             "assigned": {str(k): v for k, v in job.assigned.items()},
             "records": job.records, "audits": job.audits,
             "cheat_events": job.cheat_events,
-            "settlements": job.settlements,
+            "settlements": job.settlements, "settle_held": job.settle_held,
+            "deferred_audits": len(job.deferred_audits),
             "hash_chain_head": job.chain_head,
             "elapsed_s": round((job.finished or time.time())
                                - job.created, 2),

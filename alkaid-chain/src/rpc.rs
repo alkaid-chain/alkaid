@@ -141,7 +141,7 @@ pub fn handle_rpc(node: &SharedNode, req: &Value) -> Value {
                     .collect();
                 let floor = n.chain.state.sell_orders.values().map(|o| o.3).min();
                 json!({ "orders": orders, "floor_price_energy_milli_per_acu": floor,
-                    "reference_energy_per_acu": 10 })
+                    "reference_energy_per_acu": null })
             }
             "alkaid_miners" => json!({ "miners": n.chain.state.miners.iter()
                 .map(|(a, t)| json!({ "account": to_hex(a), "gpu_tier": t,
@@ -157,8 +157,35 @@ pub fn handle_rpc(node: &SharedNode, req: &Value) -> Value {
                 "double_sign": n.chain.evidence.iter().map(|(v, h, a, b)| json!({
                     "validator": to_hex(v), "height": h,
                     "hash_a": to_hex(a), "hash_b": to_hex(b),
+                })).collect::<Vec<_>>(),
+                "vote_equivocation": n.chain.bft.equivocations.iter().map(|e| json!({
+                    "validator": to_hex(&e.voter),
+                    "kind": format!("{:?}", e.kind),
+                    "height": e.height, "round": e.round,
+                    "hash_a": to_hex(&e.hash_a), "hash_b": to_hex(&e.hash_b),
                 })).collect::<Vec<_>>()
             }),
+            "alkaid_finality" => json!({
+                "height": n.chain.state.height,
+                "finalized_height": n.chain.bft.finalized_height,
+                "finalized_hash": to_hex(&n.chain.bft.finalized_hash),
+                "validators": n.chain.bft.validators.len(),
+                "quorum": n.chain.bft.quorum(),
+            }),
+            "alkaid_checkpoint" => {
+                let h = params.get("height").and_then(|v| v.as_u64())
+                    .unwrap_or(n.chain.bft.finalized_height);
+                match n.chain.bft.checkpoint(h) {
+                    Some(cp) => json!({
+                        "found": true, "height": cp.height,
+                        "hash": to_hex(&cp.block_hash),
+                        "signers": cp.precommits.iter()
+                            .map(|sv| to_hex(&sv.vote.voter)).collect::<Vec<_>>(),
+                        "checkpoint_hex": to_hex(&cp.encode()),
+                    }),
+                    None => json!({ "found": false, "height": h }),
+                }
+            }
             _ => return Err("unknown method".into()),
         })
     })();
