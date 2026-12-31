@@ -1,50 +1,119 @@
-# 摇光 Alkaid
+# Alkaid
 
-> 北斗第七星摇光，破军星。一条为推理而生的链：矿工干推理的活，按活拿钱，作恶罚没。
+[English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md) | [Русский](README.ru.md)
 
-Alkaid 是独立的 L1 推理网络。模型被数学切成块，任意硬件领一块参与计算；
-整数规范定死算术，验证像哈希一样简单——抽查重算、比对哈希，改 1 bit 必检出。
+Alkaid （摇光， the seventh star of the Big Dipper) is an independent L1
+inference network: miners do inference work, get paid for the work, and are
+slashed for cheating. Models are mathematically split into shards; any
+hardware can claim a shard and compute. An integer spec fixes the arithmetic,
+so verification is as simple as a hash — spot-recompute a shard, compare
+hashes, and a single flipped bit is always caught.
 
-## 设计
+## What is Alkaid?
 
-- **算力本身就是价值**：推理有人买单，电费是真实成本，闲置设备是真实盈余。链只做记账与验证。
-- **价格交易产生**：平台不定价。矿工按成本报价领块，买家按预算出价，成交价在市场形成；平台只做撮合、托管、结算、公布成交价。
-- **零发行**：无区块奖励、无水龙头。矿工收入只来自真实订单；创世/系统 ACU 不可兑、不可洗成可兑。ACU 是 Alkaid 自己的记账单位（1 ACU = 1e18 参考 FLOPs），不锚定任何外部货币。金额符号定为 **∀**（∀100 = 100 ACU；∀ 后跟数字是金额，跟变量才是量词），初期金额先写 ACU、逐步切换；代码与 API 里用 ACU / micro-ACU。
-- **分片，任意硬件**：专业加速卡、GPU/NPU、老显卡、CPU、开发板、路由器、手表——按算力比例领块赚钱，没有整模型门槛。MoE 专家的天然切分点让巨无霸模型（DeepSeek/GLM/Kimi 量级）也能拼出来。
-- **整数规范，比特精确**：激活 int32 定点、权重 int16、非线性查表。整数加法满足结合律，任意并行顺序结果逐比特唯一；kernel 内部无浮点即可用 SOTA 整数 kernel 且保持可验证。验证 = 抽查重算比哈希，无容差、无打分。
-- **延迟与稳定靠冗余买**：同一块多副本竞速、局部性调度、掉线自动切换；出价越高副本越宽，SLA 连续可调。同价位下无单点的蜂群比单点服务更稳。MTP 多 token 预测头做投机解码，解单流深度。
-- **权重 P2P 分发**：块权重内容寻址，矿工从持有同块的邻居下载并验哈希；蜂群无此块时回源原始权重本地切片，之后成为新分发源。
-- **完全去中心**：客户端带节点，本地 `127.0.0.1` 开 OpenAI 兼容接口，应用连 localhost 即可。域名与网关不是架构必需品；买家、矿工、验证者是同一软件的不同角色。
-- **规范定死，实现放开**：链只定整数规范、验证与结算规则；语言、kernel、硬件、优化全由生态竞争——比特币的路径。
+- **Compute itself is the value.** Inference has real buyers, electricity is
+  a real cost, idle devices are a real surplus. The chain only does
+  accounting and verification.
+- **Prices come from trades.** The platform does not set prices. Miners quote
+  by their costs, buyers bid by their budgets, and the clearing price forms
+  in the market. The platform only matches, escrows, settles, and publishes
+  trade prices.
+- **Zero issuance.** No block rewards, no faucet. Miner income comes only
+  from real paid orders; genesis/system ACU is non-redeemable and cannot be
+  laundered into redeemable ACU. ACU is Alkaid's own unit of account
+  (1 ACU = 1e18 reference FLOPs), anchored to no external currency. The
+  amount symbol is **∀** (∀100 = 100 ACU); amounts are written in ACU for
+  now and will switch over gradually. Code and APIs use ACU / micro-ACU.
+- **Shards, any hardware.** Professional accelerators, GPUs/NPUs, old
+  graphics cards, CPUs, dev boards, routers, watches — each claims shards
+  in proportion to its compute and earns accordingly. There is no
+  whole-model threshold. MoE experts are natural shard boundaries, so
+  giant models (DeepSeek/GLM/Kimi class) can be assembled by the swarm.
+- **Integer spec, bit-exact.** Activations are int32 fixed-point, weights
+  int16, nonlinearities are lookup tables. Integer addition is associative,
+  so any parallel order gives bit-identical output; kernels with no
+  floating point inside can use state-of-the-art integer kernels and stay
+  verifiable. Verification is spot-recomputation against a hash — no
+  tolerance, no scoring.
+- **Latency and stability are bought with redundancy.** Shards are raced
+  across replicas, scheduled for locality, and failed over automatically;
+  a higher bid buys wider replication, so SLA is continuously adjustable.
+  At the same price, a swarm with no single point of failure is steadier
+  than a single-point service. MTP multi-token prediction heads provide
+  speculative decoding to cut single-stream depth.
+- **Weights are distributed peer-to-peer.** Shard weights are
+  content-addressed; miners download a shard from neighbours holding it and
+  verify the hash. If the swarm has no copy, they fetch the original
+  weights, shard locally, and become a new source.
+- **Fully decentralized.** The client carries a node and exposes an
+  OpenAI-compatible API on local `127.0.0.1`; applications connect to
+  localhost. Domains and gateways are not architectural requirements.
+  Buyers, miners, and validators are roles of the same software.
+- **Spec fixed, implementation open.** The chain fixes only the integer
+  spec, verification, and settlement rules. Language, kernels, hardware,
+  and optimization compete freely — the Bitcoin path.
 
-整租/活期两档：整租买确定性（SLA 扣款、保证金真锁定），活期吃闲置（零质押起步、收入自动补质押）。见 `doc/LEASE.md`。
+Two miner tiers: reserved leases buy determinism (SLA deductions, bonds
+really locked on-chain), spot work eats idle capacity (zero-stake start,
+income auto-tops stake). See `doc/LEASE.md`.
 
-## 状态（诚实标注）
+## Status (honest labeling)
 
-测试网运行中（2026-12-27 上线）。已完成：链与钱包、网关自动托管结算、整租/活期与反女巫同时探针、保证金链上锁定/罚没、分片矿工与网关组链、作弊检出罚没端到端、红队审计与修复（`doc/REDTEAM.md`）、链规则与网关的形式化证明（`formal/`，进行中）。
+Testnet running (launched 2026-12-27). Done: chain and wallet, gateway
+auto-escrow settlement, reserved/spot tiers with anti-Sybil simultaneous
+probes, on-chain bond locking/slashing, shard miners with gateway pipeline
+assembly, end-to-end cheat detection and slashing, red-team audit and fixes
+(`doc/REDTEAM.md`), formal proofs of chain rules and gateway (`formal/`,
+in progress).
 
-未完成：单验证者（BFT 多验证者未上）、第一个真实外部矿工与买家、ACU 买入渠道未定、整模型模式的模型身份证明（分片模式已比特精确解决）、分片 KV cache 与 C 极速引擎（`shard-c/`，进行中）、去中心客户端打包。闭源模型进不来——权重不公开无法切片验证。
+Not done: single validator (multi-validator BFT not yet), first real
+external miner and buyer, ACU purchase on-ramp undecided, model-identity
+proof for whole-model mode (shard mode already solves it bit-exactly),
+shard KV cache and the fast C engine (`shard-c/`, in progress),
+decentralized client packaging. Closed-source models cannot join — without
+public weights there is nothing to shard and verify.
 
-## 构建与运行
+## Building
 
 ```sh
-# 链与钱包（Rust）
+# Chain and wallet (Rust)
 cd alkaid-chain && cargo build --release && cargo test
 
-# 网关 / 矿工（Python 3，标准库 + numpy）
-python3 -m cin.miner --help        # 矿工（含 --shard 分片模式）
-./install.sh                        # 一键装矿工（检测引擎、生成钱包、零质押注册）
+# Gateway / miner (Python 3, standard library + numpy)
+python3 -m cin.miner --help        # miner (including --shard mode)
+./install.sh                        # one-click miner install
+```
 
-# 测试一键跑
+Miner details: `doc/MINER-README.md`. Design documents: `doc/`. Integer
+shard spec and experiment report: `doc/shard-spec/`.
+
+## License
+
+Alkaid is released under the terms of the MIT license. See `LICENSE` for
+more information.
+
+## Development Process
+
+The `main` branch is regularly built and tested, but it is not guaranteed
+to be completely stable. The contribution workflow is described in
+`CONTRIBUTING.md`.
+
+## Testing
+
+Testing and code review are the bottleneck for development. Developers are
+strongly encouraged to write unit tests for new code. Run the full suite
+with:
+
+```sh
 ./test.sh
 ```
 
-矿工详细说明见 `doc/MINER-README.md`，设计文档见 `doc/`，整数分片规范与实验报告见 `doc/shard-spec/`。
+Changes should be tested by somebody other than the developer who wrote
+the code. This is especially important for large or high-risk changes.
 
-## 参与
+## Translations
 
-见 `CONTRIBUTING.md`。仓库地址占位：`github.com/alkaid-chain/alkaid`（单独账号，待注册）。
-
-## 许可证
-
-MIT，见 `LICENSE`（待项目方最终确认）。
+README translations live beside this file (`README.zh-CN.md`,
+`README.ja.md`, `README.ko.md`, `README.es.md`, `README.ru.md`). The
+English version is canonical; translations should track it. Translation
+fixes are welcome as pull requests.
