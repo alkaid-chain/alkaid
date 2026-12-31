@@ -1,0 +1,554 @@
+//! Node: append-only block log persistence, mempool, TCP gossip sync.
+//!
+//! Wire protocol (line-based, hex payloads):
+//!   HELLO <height>            -> peer replies BLOCKS <from> or nothing
+//!   GETBLOCKS <from_height>   -> BLOCK <hex> * n, then END
+//!   BLOCK <hex>               -> gossip push, validated on receipt
+//!   TX <hex>                  -> gossip push into mempool
+use crate::codec::*;
+use crate::crypto::{from_hex, sha256, to_hex, verify, Keypair};
+use crate::{AccountId, AcuBalance, Chain, SignedBlock, SignedTx, TxError};
+use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct Node {
+    pub chain: Chain,
+    pub allocations: Vec<(AccountId, AcuBalance)>,
+    pub mempool: Vec<SignedTx>,
+    pub data_dir: PathBuf,
+    pub keypair: Option<Keypair>,
+}
+
+impl Node {
+    pub fn open(
+        data_dir: PathBuf,
+        validators: Vec<AccountId>,
+        allocations: Vec<(AccountId, AcuBalance)>,
+        keypair: Option<Keypair>,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+        let snap_path = data_dir.join("snapshot.json");
+        let mut chain = if snap_path.exists() {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&snap_path)?)
+                .expect("corrupt snapshot json");
+            // Validator rotation: historical blocks were signed by the
+            // snapshot's validator set, so replay under that set; the CLI
+            // set takes over for new blocks after replay (below). This
+            // makes --seed/--validators rotation lossless on one node.
+            let snap_validators: Vec<AccountId> = v["validators"].as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str())
+                    .filter_map(|s| from_hex(s))
+                    .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                    .collect())
+                .unwrap_or_default();
+            let replay_set = if snap_validators.is_empty() {
+                validators.clone()
+            } else { snap_validators };
+            chain_from_snapshot(&v, replay_set)
+                .expect("snapshot failed conservation/parse check")
+        } else {
+            Chain::genesis(validators.clone(), &allocations)
+        };
+        let snap_height = chain.state.height;
+        let log = data_dir.join("blocks.log");
+        if log.exists() {
+            let content = std::fs::read_to_string(&log)?;
+            for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                let bytes = from_hex(line.trim()).expect("corrupt block log hex");
+                let sb = decode_signed_block(&bytes).expect("corrupt block log entry");
+                if sb.block.height <= snap_height {
+                    // already in snapshot; keep recent ones for queries
+                    if sb.block.height + 1000 > snap_height {
+                        chain.blocks.push(sb);
+                    }
+                } else {
+                    chain.accept_block(sb).expect("block log replay failed");
+                }
+            }
+        }
+        chain.prune_blocks(10000);
+        chain.validators = validators; // rotation point: new blocks, new set
+        Ok(Node { chain, allocations, mempool: Vec::new(), data_dir, keypair })
+    }
+
+    fn persist(&mut self, sb: &SignedBlock) -> std::io::Result<()> {
+        {
+            let mut f = OpenOptions::new().create(true).append(true)
+                .open(self.data_dir.join("blocks.log"))?;
+            writeln!(f, "{}", to_hex(&encode_signed_block(sb)))?;
+            f.sync_all()?;
+        }
+        self.chain.prune_blocks(10000);
+        let every: u64 = std::env::var("ALKAID_SNAPSHOT_EVERY").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(10000);
+        if every > 0 && sb.block.height % every == 0 {
+            self.write_snapshot()?;
+        }
+        Ok(())
+    }
+
+    /// Write state snapshot atomically, then rewrite blocks.log with
+    /// only the most recent ALKAID_LOG_KEEP blocks (default 1000).
+    pub fn write_snapshot(&self) -> std::io::Result<()> {
+        let tmp = self.data_dir.join("snapshot.json.tmp");
+        let dst = self.data_dir.join("snapshot.json");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            write!(f, "{}", snapshot_json_signed(&self.chain, self.keypair.as_ref()))?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &dst)?;
+        let keep: usize = std::env::var("ALKAID_LOG_KEEP").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(1000);
+        let blocks = &self.chain.blocks;
+        let start = blocks.len().saturating_sub(keep);
+        let log_tmp = self.data_dir.join("blocks.log.tmp");
+        {
+            let mut f = std::fs::File::create(&log_tmp)?;
+            for b in &blocks[start..] {
+                writeln!(f, "{}", to_hex(&encode_signed_block(b)))?;
+            }
+            f.sync_all()?;
+        }
+        std::fs::rename(&log_tmp, self.data_dir.join("blocks.log"))?;
+        Ok(())
+    }
+
+    pub fn submit_tx(&mut self, stx: SignedTx) -> Result<(), TxError> {
+        if !stx.verify() { return Err(TxError::BadSignature); }
+        // M1/M3: mempool cap + bounded expiry window on public submit
+        // (legacy v1 txs decode with expiry 0 and are rejected here).
+        if self.mempool.len() >= 1000 { return Err(TxError::BadBlock); }
+        let h = self.chain.state.height;
+        if stx.expiry_height <= h || stx.expiry_height > h + 100_000 {
+            return Err(TxError::TxExpired);
+        }
+        // dry-run against tip state + mempool nonces
+        let mut probe = self.chain.state.clone();
+        for pending in &self.mempool {
+            let _ = probe.apply_signed(pending, &self.chain.next_validator());
+        }
+        probe.apply_signed(&stx, &self.chain.next_validator())?;
+        self.mempool.push(stx);
+        Ok(())
+    }
+
+    pub fn produce(&mut self) -> Result<SignedBlock, TxError> {
+        let kp = self.keypair.clone().ok_or(TxError::NotValidator)?;
+        let txs = std::mem::take(&mut self.mempool);
+        match self.chain.produce_signed_block(&kp, txs.clone()) {
+            Ok(sb) => {
+                self.persist(&sb).map_err(|_| TxError::BadBlock)?;
+                Ok(sb)
+            }
+            Err(e) => { self.mempool = txs; Err(e) }
+        }
+    }
+
+    pub fn accept(&mut self, sb: SignedBlock) -> Result<(), TxError> {
+        self.chain.accept_block(sb.clone())?;
+        self.persist(&sb).map_err(|_| TxError::BadBlock)?;
+        // drop mempool txs now included / nonce-consumed
+        let state = &self.chain.state;
+        self.mempool.retain(|t| t.nonce >= state.nonce(&t.signer));
+        Ok(())
+    }
+
+    /// Slash a double-signing validator using recorded evidence.
+    /// Returns slash tx to include in a validator-signed block.
+    pub fn double_sign_slash_tx(&self, validator: &AccountId, amount: AcuBalance) -> Option<crate::Tx> {
+        if self.chain.evidence.iter().any(|(v, _, _, _)| v == validator) {
+            Some(crate::Tx::Slash { who: *validator, amount })
+        } else { None }
+    }
+}
+
+// ---- state snapshot (blocks.log pruning) ----
+// Snapshot = full State as JSON + tip hash, written atomically
+// (tmp + rename + fsync) every ALKAID_SNAPSHOT_EVERY blocks
+// (default 10000). After a snapshot, blocks.log is rewritten with
+// only the most recent ALKAID_LOG_KEEP blocks (default 1000) for
+// alkaid_block queries; restart loads snapshot then replays only
+// log blocks newer than the snapshot height. Crash between snapshot
+// and log rewrite is safe: replay skips heights <= snapshot.
+
+fn acct_map_json<V: Copy>(m: &std::collections::BTreeMap<AccountId, V>, f: impl Fn(V) -> i64) -> Value {
+    Value::Object(m.iter().map(|(k, v)| (to_hex(k), json!(f(*v)))).collect())
+}
+
+pub fn snapshot_json(chain: &Chain) -> Value {
+    snapshot_json_signed(chain, None)
+}
+
+/// M14: snapshot carries sha256 state_hash over canonical JSON and,
+/// when the node holds a validator key, an ed25519 signature over it.
+pub fn snapshot_json_signed(chain: &Chain, signer: Option<&Keypair>) -> Value {
+    let st = &chain.state;
+    let mut v = json!({
+        "version": 2,
+        "height": st.height,
+        "last_hash": to_hex(&chain.last_hash),
+        "validators": chain.validators.iter().map(|v| to_hex(v)).collect::<Vec<_>>(),
+        "balances": acct_map_json(&st.balances, |v: AcuBalance| v.micro()),
+        "redeemable": acct_map_json(&st.redeemable, |v: AcuBalance| v.micro()),
+        "stakes": acct_map_json(&st.stakes, |v: AcuBalance| v.micro()),
+        "stakes_redeemable": acct_map_json(&st.stakes_redeemable, |v: AcuBalance| v.micro()),
+        "settled_tasks": st.settled_tasks.iter()
+            .map(|(payer, id)| json!({"payer": to_hex(payer), "task_id": id}))
+            .collect::<Vec<_>>(),
+        "total_issued": st.total_issued.micro(),
+        "total_burned": st.total_burned.micro(),
+        "nonces": Value::Object(st.nonces.iter().map(|(k, v)| (to_hex(k), json!(v))).collect()),
+        "miners": Value::Object(st.miners.iter().map(|(k, v)| (to_hex(k), json!(v))).collect()),
+        "models": st.models.iter().map(|((id, ver), m)| json!({
+            "model_id": id, "version": ver, "total_params": m.total_params,
+            "moe_active_permille": m.moe_active_permille,
+            "attn_flops_per_token": m.attn_flops_per_token,
+            "precision_tier": m.precision_tier,
+            "weights_hash": to_hex(&m.weights_hash) })).collect::<Vec<_>>(),
+        "total_workload": st.total_workload.micro(),
+        "miner_workload": acct_map_json(&st.miner_workload, |v: crate::AcuWorkload| v.micro()),
+        "escrows": st.escrows.iter().map(|((payer, id), (amt, red, dl))| json!({
+            "task_id": id, "payer": to_hex(payer),
+            "amount": amt.micro(), "redeemable": red.micro(),
+            "deadline_height": dl })).collect::<Vec<_>>(),
+        "bonds": st.bonds.iter().map(|(id, (miner, ben, amt, red, exp))| json!({
+            "contract_id": id, "miner": to_hex(miner),
+            "beneficiary": to_hex(ben), "amount": amt.micro(),
+            "redeemable": red.micro(), "expiry_height": exp }))
+            .collect::<Vec<_>>(),
+        "irreversible_fees": st.irreversible_fees.micro(),
+        "subsidy_paid": st.subsidy_paid.micro(),
+        "period_budget": st.period_budget.micro(),
+        "issued_in_period": st.issued_in_period.micro(),
+        "sell_orders": st.sell_orders.iter().map(|(id, (seller, amt, red, price))| json!({
+            "order_id": id, "seller": to_hex(seller), "amount": amt.micro(),
+            "redeemable": red.micro(), "price": price })).collect::<Vec<_>>(),
+        "compute_credits": st.compute_credits.iter().map(|(id, (issuer, miner, holder, cap, expiry, coll, coll_red))| json!({
+            "credit_id": id, "issuer": to_hex(issuer), "miner": to_hex(miner), "holder": to_hex(holder),
+            "capacity": cap.micro(), "expiry_height": expiry,
+            "collateral": coll.micro(), "collateral_redeemable": coll_red.micro() })).collect::<Vec<_>>(),
+    });
+    let canon = serde_json::to_string(&v).unwrap_or_default();
+    let hash = sha256(canon.as_bytes());
+    v["state_hash"] = json!(to_hex(&hash));
+    if let Some(kp) = signer {
+        let mut msg = b"ALKAID-SNAPSHOT-v2".to_vec();
+        msg.extend_from_slice(&hash);
+        v["signer"] = json!(to_hex(&kp.account()));
+        v["signature"] = json!(to_hex(&kp.sign(&msg)));
+    }
+    v
+}
+
+fn parse_acct_hex(s: &str) -> Option<AccountId> {
+    from_hex(s)?.try_into().ok()
+}
+
+fn acct_map_parse(v: &Value) -> std::collections::BTreeMap<AccountId, AcuBalance> {
+    let mut m = std::collections::BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if let (Some(a), Some(n)) = (parse_acct_hex(k), val.as_i64()) {
+                m.insert(a, AcuBalance::from_micro(n));
+            }
+        }
+    }
+    m
+}
+
+pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chain> {
+    // M14: verify state_hash/signature when present (legacy snapshots
+    // without them are accepted once for migration, then rewritten).
+    if let Some(h) = v["state_hash"].as_str() {
+        let mut bare = v.clone();
+        if let Some(obj) = bare.as_object_mut() {
+            obj.remove("state_hash"); obj.remove("signer");
+            obj.remove("signature");
+        }
+        let canon = serde_json::to_string(&bare).ok()?;
+        if to_hex(&sha256(canon.as_bytes())) != h { return None; }
+        if let (Some(signer), Some(sig)) =
+            (v["signer"].as_str(), v["signature"].as_str()) {
+            let signer_acct = parse_acct_hex(signer)?;
+            if !validators.contains(&signer_acct) { return None; }
+            let sig_bytes: [u8; 64] = from_hex(sig)?.try_into().ok()?;
+            let mut msg = b"ALKAID-SNAPSHOT-v2".to_vec();
+            msg.extend_from_slice(&from_hex(h)?);
+            if !verify(&signer_acct, &msg, &sig_bytes) { return None; }
+        }
+    }
+    let mut st = crate::State::default();
+    st.height = v["height"].as_u64()?;
+    st.balances = acct_map_parse(&v["balances"]);
+    st.redeemable = acct_map_parse(&v["redeemable"]);
+    st.stakes = acct_map_parse(&v["stakes"]);
+    st.stakes_redeemable = acct_map_parse(&v["stakes_redeemable"]);
+    if let Some(a) = v["settled_tasks"].as_array() {
+        for x in a {
+            if let Some(id) = x.as_u64() {
+                // legacy: payer unknown, zero-account namespace guard
+                st.settled_tasks.insert(([0u8; 32], id));
+            } else if let (Some(payer), Some(id)) = (
+                x["payer"].as_str().and_then(parse_acct_hex),
+                x["task_id"].as_u64()) {
+                st.settled_tasks.insert((payer, id));
+            }
+        }
+    }
+    st.total_issued = AcuBalance::from_micro(v["total_issued"].as_i64()?);
+    st.total_burned = AcuBalance::from_micro(v["total_burned"].as_i64().unwrap_or(0));
+    if let Some(obj) = v["nonces"].as_object() {
+        for (k, val) in obj {
+            if let (Some(a), Some(n)) = (parse_acct_hex(k), val.as_u64()) {
+                st.nonces.insert(a, n);
+            }
+        }
+    }
+    if let Some(obj) = v["miners"].as_object() {
+        for (k, val) in obj {
+            if let (Some(a), Some(n)) = (parse_acct_hex(k), val.as_u64()) {
+                st.miners.insert(a, n);
+            }
+        }
+    }
+    if let Some(a) = v["models"].as_array() {
+        for m in a {
+            let id = m["model_id"].as_u64()?;
+            let ver = m["version"].as_u64()?;
+            st.models.insert((id, ver), crate::vuc::ModelRef {
+                version: ver,
+                total_params: m["total_params"].as_i64()?,
+                moe_active_permille: m["moe_active_permille"].as_i64()?,
+                attn_flops_per_token: m["attn_flops_per_token"].as_i64().unwrap_or(0),
+                precision_tier: m["precision_tier"].as_u64().unwrap_or(1),
+                weights_hash: parse_acct_hex(m["weights_hash"].as_str()?)?,
+            });
+        }
+    }
+    st.total_workload = crate::AcuWorkload::from_micro(v["total_workload"].as_i64().unwrap_or(0));
+    st.miner_workload = acct_map_parse(&v["miner_workload"]).into_iter()
+        .map(|(k, val)| (k, crate::AcuWorkload::from_micro(val.micro()))).collect();
+    if let Some(a) = v["escrows"].as_array() {
+        for e in a {
+            st.escrows.insert(
+                (parse_acct_hex(e["payer"].as_str()?)?, e["task_id"].as_u64()?),
+                (AcuBalance::from_micro(e["amount"].as_i64()?),
+                 AcuBalance::from_micro(e["redeemable"].as_i64().unwrap_or(0)),
+                 e["deadline_height"].as_u64().unwrap_or(0)));
+        }
+    }
+    if let Some(a) = v["bonds"].as_array() {
+        for b in a {
+            st.bonds.insert(b["contract_id"].as_u64()?,
+                (parse_acct_hex(b["miner"].as_str()?)?,
+                 parse_acct_hex(b["beneficiary"].as_str()?)?,
+                 AcuBalance::from_micro(b["amount"].as_i64()?),
+                 AcuBalance::from_micro(b["redeemable"].as_i64().unwrap_or(0)),
+                 b["expiry_height"].as_u64().unwrap_or(0)));
+        }
+    }
+    st.irreversible_fees = AcuBalance::from_micro(v["irreversible_fees"].as_i64().unwrap_or(0));
+    st.subsidy_paid = AcuBalance::from_micro(v["subsidy_paid"].as_i64().unwrap_or(0));
+    st.period_budget = AcuBalance::from_micro(v["period_budget"].as_i64().unwrap_or(0));
+    st.issued_in_period = AcuBalance::from_micro(v["issued_in_period"].as_i64().unwrap_or(0));
+    if let Some(a) = v["sell_orders"].as_array() {
+        for o in a {
+            st.sell_orders.insert(o["order_id"].as_u64()?,
+                (parse_acct_hex(o["seller"].as_str()?)?,
+                 AcuBalance::from_micro(o["amount"].as_i64()?),
+                 AcuBalance::from_micro(o["redeemable"].as_i64().unwrap_or(0)),
+                 o["price"].as_i64().unwrap_or(0)));
+        }
+    }
+    if let Some(a) = v["compute_credits"].as_array() {
+        for c in a {
+            st.compute_credits.insert(c["credit_id"].as_u64()?,
+                (parse_acct_hex(c["issuer"].as_str()?)?,
+                 parse_acct_hex(c["miner"].as_str()?)?,
+                 parse_acct_hex(c["holder"].as_str().unwrap_or(""))?,
+                 crate::AcuWorkload::from_micro(c["capacity"].as_i64()?),
+                 c["expiry_height"].as_u64()?,
+                 AcuBalance::from_micro(c["collateral"].as_i64()?),
+                 AcuBalance::from_micro(c["collateral_redeemable"].as_i64().unwrap_or(0))));
+        }
+    }
+    let last_hash = parse_acct_hex(v["last_hash"].as_str()?)?;
+    if !st.check_conservation() { return None; }
+    // M14 invariants: no negative balances, redeemable never exceeds
+    // its parent balance/stake/escrow/bond.
+    for (acct, bal) in &st.balances {
+        if *bal < 0 { return None; }
+        if st.redeemable_balance(acct) > *bal { return None; }
+        if st.redeemable_balance(acct) < 0 { return None; }
+    }
+    for (acct, stake) in &st.stakes {
+        if *stake < 0 { return None; }
+        let sr = st.stakes_redeemable.get(acct).copied().unwrap_or_default();
+        if sr < 0 || sr > *stake { return None; }
+    }
+    for (amt, red, _) in st.escrows.values() {
+        if *amt <= 0 || *red < 0 || *red > *amt { return None; }
+    }
+    for (_, _, amt, red, _) in st.bonds.values() {
+        if *amt <= 0 || *red < 0 || *red > *amt { return None; }
+    }
+    if st.total_issued < 0 || st.total_burned < 0 { return None; }
+    Some(Chain::from_snapshot(st, validators, last_hash))
+}
+
+pub type SharedNode = Arc<Mutex<Node>>;
+
+/// M2: P2P line cap (block hex for a full block fits well under 1MB),
+/// connection cap, GETBLOCKS page size.
+pub const P2P_MAX_LINE: usize = 1_048_576;
+pub const P2P_MAX_CONN: usize = 32;
+pub const P2P_PAGE: usize = 100;
+
+fn read_capped(reader: &mut BufReader<TcpStream>, line: &mut String) -> bool {
+    line.clear();
+    match reader.by_ref().take((P2P_MAX_LINE + 1) as u64).read_line(line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => line.len() <= P2P_MAX_LINE,
+    }
+}
+
+fn handle_conn(stream: TcpStream, node: SharedNode) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
+    let mut writer = stream;
+    let mut line = String::new();
+    loop {
+        if !read_capped(&mut reader, &mut line) { break; }
+        let parts: Vec<&str> = line.trim().splitn(2, ' ').collect();
+        match parts.as_slice() {
+            ["HELLO", h] => {
+                let peer_h: u64 = h.parse().unwrap_or(0);
+                let my_h = node.lock().unwrap().chain.state.height;
+                if peer_h > my_h {
+                    let _ = writeln!(writer, "GETBLOCKS {}", my_h + 1);
+                } else {
+                    let _ = writeln!(writer, "HEIGHT {my_h}");
+                }
+            }
+            ["GETBLOCKS", from] => {
+                let from: u64 = from.parse().unwrap_or(1);
+                let blocks: Vec<String> = {
+                    let n = node.lock().unwrap();
+                    n.chain.blocks.iter()
+                        .filter(|b| b.block.height >= from)
+                        .take(P2P_PAGE)
+                        .map(|b| to_hex(&encode_signed_block(b)))
+                        .collect()
+                };
+                for b in blocks { let _ = writeln!(writer, "BLOCK {b}"); }
+                let _ = writeln!(writer, "END");
+            }
+            ["BLOCK", hex] => {
+                if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
+                    let _ = node.lock().unwrap().accept(sb);
+                }
+            }
+            ["TX", hex] => {
+                if let Some(stx) = from_hex(hex).and_then(|b| decode_signed_tx(&b)) {
+                    let _ = node.lock().unwrap().submit_tx(stx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    let active = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        if let Ok(s) = stream {
+            if active.load(Ordering::Relaxed) >= P2P_MAX_CONN { continue; }
+            active.fetch_add(1, Ordering::Relaxed);
+            let n = node.clone();
+            let active = active.clone();
+            std::thread::spawn(move || {
+                handle_conn(s, n);
+                active.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Connect to a peer, sync blocks (longer chain wins via tip extension;
+/// full reorg uses Chain::sync_from when peer chain diverges), push ours.
+pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let my_h = node.lock().unwrap().chain.state.height;
+    writeln!(stream, "HELLO {my_h}")?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let mut page_blocks = 0usize;
+    let mut last_height = 0u64;
+    // read replies until END or timeout-ish single response
+    loop {
+        if !read_capped(&mut reader, &mut line) { break; }
+        let parts: Vec<&str> = line.trim().splitn(2, ' ').collect();
+        match parts.as_slice() {
+            ["GETBLOCKS", from] => {
+                let from: u64 = from.parse().unwrap_or(1);
+                // peer wants our blocks: but this conn is client side;
+                // push them as BLOCK gossip instead.
+                let blocks: Vec<String> = {
+                    let n = node.lock().unwrap();
+                    n.chain.blocks.iter().filter(|b| b.block.height >= from)
+                        .map(|b| to_hex(&encode_signed_block(b))).collect()
+                };
+                for b in blocks { writeln!(stream, "BLOCK {b}")?; }
+                break;
+            }
+            ["HEIGHT", h] => {
+                let peer_h: u64 = h.parse().unwrap_or(0);
+                if peer_h > my_h {
+                    writeln!(stream, "GETBLOCKS {}", my_h + 1)?;
+                    continue;
+                }
+                break;
+            }
+            ["BLOCK", hex] => {
+                if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
+                    last_height = sb.block.height;
+                    page_blocks += 1;
+                    let _ = node.lock().unwrap().accept(sb);
+                }
+            }
+            ["END"] => {
+                // M2 paging: full page -> request next page.
+                if page_blocks >= P2P_PAGE && last_height > 0 {
+                    page_blocks = 0;
+                    writeln!(stream, "GETBLOCKS {}", last_height + 1)?;
+                    continue;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+pub fn gossip_block(addr: &str, sb: &SignedBlock) -> std::io::Result<()> {
+    let mut s = TcpStream::connect(addr)?;
+    writeln!(s, "BLOCK {}", to_hex(&encode_signed_block(sb)))
+}
+pub fn gossip_tx(addr: &str, stx: &SignedTx) -> std::io::Result<()> {
+    let mut s = TcpStream::connect(addr)?;
+    writeln!(s, "TX {}", to_hex(&encode_signed_tx(stx)))
+}
+
+#[allow(dead_code)]
+fn _unused(_: &dyn Read) {}

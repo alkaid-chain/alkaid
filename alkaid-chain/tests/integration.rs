@@ -1,0 +1,302 @@
+use alkaid_chain::codec::*;
+use alkaid_chain::crypto::{to_hex, Keypair};
+use alkaid_chain::gateway::{submit_settlement, CompletedTask};
+use alkaid_chain::node::{gossip_block, serve_p2p, sync_with_peer, Node};
+use alkaid_chain::rpc::{rpc_call, serve_rpc};
+use alkaid_chain::{AcuBalance, Chain, SignedBlock, SignedTx, Tx, TxError};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("alkaid-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn replay_attack_rejected() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let mut c = Chain::genesis(vec![v.account()], &[(u.account(), AcuBalance::from_micro(1_000_000))]);
+    let stx = SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(100) });
+    c.produce_signed_block(&v, vec![stx.clone()]).unwrap();
+    // same signed tx again: nonce consumed
+    assert_eq!(c.produce_signed_block(&v, vec![stx]).unwrap_err(), TxError::BadNonce);
+}
+
+#[test]
+fn tampered_tx_rejected() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let mut c = Chain::genesis(vec![v.account()], &[(u.account(), AcuBalance::from_micro(1_000_000))]);
+    let mut stx = SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(100) });
+    if let Tx::Transfer { amount, .. } = &mut stx.tx { *amount = AcuBalance::from_micro(999_999); }
+    assert_eq!(c.produce_signed_block(&v, vec![stx]).unwrap_err(), TxError::BadSignature);
+    // signer mismatch: m signs u's transfer
+    let stx2 = SignedTx::sign(&m, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(1) });
+    assert_eq!(c.produce_signed_block(&v, vec![stx2]).unwrap_err(), TxError::SignerMismatch);
+}
+
+#[test]
+fn restart_recovery_from_block_log() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let dir = tmpdir("restart");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(1_000_000))];
+    {
+        let mut n = Node::open(dir.clone(), vec![v.account()], alloc.clone(), Some(v.clone())).unwrap();
+        n.submit_tx(SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(12345) })).unwrap();
+        n.produce().unwrap();
+        n.produce().unwrap();
+        assert_eq!(n.chain.state.height, 2);
+    }
+    let n2 = Node::open(dir.clone(), vec![v.account()], alloc, Some(v)).unwrap();
+    assert_eq!(n2.chain.state.height, 2);
+    assert_eq!(n2.chain.state.balance(&m.account()), 12345);
+    assert_eq!(n2.chain.state.nonce(&u.account()), 1);
+    assert!(n2.chain.state.check_conservation());
+}
+
+#[test]
+fn double_sign_detected_and_slashable() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(1_000_000)), (v.account(), AcuBalance::from_micro(1_000_000))];
+    let mut c = Chain::genesis(vec![v.account()], &alloc);
+    // validator stakes first (signed by v, block by v)
+    c.produce_signed_block(&v, vec![
+        SignedTx::sign(&v, 0, Tx::Stake { who: v.account(), amount: AcuBalance::from_micro(500_000) }),
+    ]).unwrap();
+    let b_a = c.produce_signed_block(&v, vec![]).unwrap();
+    // competing block at same height, different content, same validator
+    let competing = SignedBlock::sign(&v, alkaid_chain::Block {
+        height: b_a.block.height,
+        parent_hash: b_a.block.parent_hash,
+        validator: v.account(),
+        txs: vec![SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: v.account(), amount: AcuBalance::from_micro(1) })],
+    });
+    assert_eq!(c.accept_block(competing).unwrap_err(), TxError::DoubleSign);
+    assert_eq!(c.evidence.len(), 1);
+    // slash via validator-signed system tx
+    c.produce_signed_block(&v, vec![
+        SignedTx::sign(&v, 1, Tx::Slash { who: v.account(), amount: AcuBalance::from_micro(500_000) }),
+    ]).unwrap();
+    assert_eq!(c.state.stake(&v.account()), 0);
+    assert!(c.state.check_conservation());
+}
+
+#[test]
+fn fork_choice_longer_chain_wins() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(1_000_000))];
+    let mut a = Chain::genesis(vec![v.account()], &alloc);
+    a.produce_signed_block(&v, vec![]).unwrap();
+    let mut b = Chain::genesis(vec![v.account()], &alloc);
+    b.produce_signed_block(&v, vec![
+        SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(777) }),
+    ]).unwrap();
+    b.produce_signed_block(&v, vec![]).unwrap();
+    // a is shorter; sync_from b's blocks adopts
+    assert!(a.sync_from(&alloc, b.blocks.clone()).unwrap());
+    assert_eq!(a.state.height, 2);
+    assert_eq!(a.state.balance(&m.account()), 777);
+    // shorter/equal does not replace
+    assert!(!a.sync_from(&alloc, b.blocks.clone()).unwrap());
+}
+
+#[test]
+fn codec_roundtrip() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u");
+    let mut c = Chain::genesis(vec![v.account()], &[(u.account(), AcuBalance::from_micro(1000))]);
+    let sb = c.produce_signed_block(&v, vec![
+        SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: v.account(), amount: AcuBalance::from_micro(5) }),
+    ]).unwrap();
+    let decoded = decode_signed_block(&encode_signed_block(&sb)).unwrap();
+    assert_eq!(decoded, sb);
+    assert!(decoded.verify());
+}
+
+#[test]
+fn two_node_sync_and_rpc_and_gateway() {
+    std::env::set_var("ALKAID_ALLOW_PRODUCE", "1");
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(100_000_000)), (m.account(), AcuBalance::from_micro(10_000_000))];
+    let dir_a = tmpdir("node-a"); let dir_b = tmpdir("node-b");
+    let node_a = Arc::new(Mutex::new(
+        Node::open(dir_a, vec![v.account()], alloc.clone(), Some(v.clone())).unwrap()));
+    let node_b = Arc::new(Mutex::new(
+        Node::open(dir_b, vec![v.account()], alloc.clone(), None).unwrap()));
+
+    // A produces 2 blocks (register model + stake, empty)
+    {
+        let mut a = node_a.lock().unwrap();
+        a.submit_tx(SignedTx::sign(&v, 0, Tx::RegisterModel { model_id: 2,
+            params: alkaid_chain::vuc::ModelRef { version: 1,
+                total_params: 32_000_000_000, moe_active_permille: 125,
+                attn_flops_per_token: 0, precision_tier: 2, weights_hash: [3; 32] } })).unwrap();
+        a.submit_tx(SignedTx::sign(&m, 0, Tx::RegisterMiner { who: m.account(), stake_amount: AcuBalance::from_micro(5_000_000), gpu_tier: 1 })).unwrap();
+        a.produce().unwrap();
+        a.produce().unwrap();
+    }
+    // serve A p2p + rpc, B syncs from A
+    let a2 = node_a.clone();
+    std::thread::spawn(move || { let _ = serve_p2p("127.0.0.1:19101", a2); });
+    let a3 = node_a.clone();
+    std::thread::spawn(move || { let _ = serve_rpc("127.0.0.1:19102", a3); });
+    std::thread::sleep(Duration::from_millis(300));
+    sync_with_peer("127.0.0.1:19101", &node_b).unwrap();
+    assert_eq!(node_b.lock().unwrap().chain.state.height, 2);
+
+    // gateway settlement via RPC to A: cin task fields
+    let resp = submit_settlement("127.0.0.1:19102", &u, &CompletedTask {
+        cin_task_id: "task-abc-123".into(),
+        model: "qwen3-32b-a3b".into(),
+        model_version: 1,
+        miner_account: m.account(),
+        miner_reputation: 0.95,
+        in_tokens: 0,
+        out_tokens: 1000,
+        model_match: true,
+        verified: true,
+        quality_permille: 1000,
+        delivery_permille: 1000,
+        payment: AcuBalance::from_micro(200_000),
+    }).unwrap();
+    assert_eq!(resp["result"]["accepted"], json!(true), "{resp}");
+
+    // produce via RPC, gossip block to B's p2p
+    let b2 = node_b.clone();
+    std::thread::spawn(move || { let _ = serve_p2p("127.0.0.1:19103", b2); });
+    std::thread::sleep(Duration::from_millis(200));
+    let prod = rpc_call("127.0.0.1:19102", "alkaid_produceBlock", json!({})).unwrap();
+    assert_eq!(prod["result"]["height"], json!(3), "{prod}");
+    let sb = node_a.lock().unwrap().chain.blocks.last().unwrap().clone();
+    gossip_block("127.0.0.1:19103", &sb).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let b = node_b.lock().unwrap();
+    assert_eq!(b.chain.state.height, 3);
+    assert!(b.chain.state.balance(&m.account()) > 5_000_000, "miner earned via gateway settlement");
+    // VUC: 32B MoE active 4B x 1000 tok => C_ref 8e12 => W = 0.000008 ACU = 8 micro-ACU workload
+    assert_eq!(b.chain.state.total_workload, 8);
+    assert!(b.chain.state.check_conservation());
+    drop(b);
+
+    // RPC queries
+    let bal = rpc_call("127.0.0.1:19102", "alkaid_balance",
+        json!({ "account": to_hex(&m.account()) })).unwrap();
+    assert!(bal["result"]["balance"].as_i64().unwrap() > 5_000_000);
+    let blk = rpc_call("127.0.0.1:19102", "alkaid_block", json!({ "height": 3 })).unwrap();
+    assert_eq!(blk["result"]["tx_count"], json!(2)); // escrow + settle
+}
+
+#[test]
+fn flop_fee_split_and_block_reward_and_register() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let mut c = Chain::genesis(vec![v.account()], &[(u.account(), AcuBalance::from_micro(10_000_000)), (m.account(), AcuBalance::from_micro(1_000_000))]);
+    c.produce_signed_block(&v, vec![
+        SignedTx::sign(&m, 0, Tx::RegisterMiner { who: m.account(), stake_amount: AcuBalance::from_micro(500_000), gpu_tier: 3090 }),
+    ]).unwrap();
+    assert_eq!(c.state.miners.get(&m.account()), Some(&3090));
+    c.produce_signed_block(&v, vec![
+        SignedTx::sign(&v, 0, Tx::RegisterModel { model_id: 1,
+            params: alkaid_chain::vuc::ModelRef { version: 1,
+                total_params: 7_000_000_000, moe_active_permille: 1000,
+                attn_flops_per_token: 0, precision_tier: 1, weights_hash: [7; 32] } }),
+    ]).unwrap();
+    // VUC settle: escrow P_bid=2000 -> miner 1700, protocol 300 (half burned)
+    c.produce_signed_block(&v, vec![
+        SignedTx::sign(&u, 0, Tx::EscrowTask { task_id: 1, payer: u.account(), amount: AcuBalance::from_micro(2000), deadline_height: 0 }),
+        SignedTx::sign(&u, 1, Tx::SettleInference {
+            task_id: 1, payer: u.account(), miner: m.account(), model_match: true,
+            miner_rep_permille: 900, model_id: 1, model_version: 1,
+            in_tokens: 0, out_tokens: 1000, verified: true,
+            quality_permille: 1000, delivery_permille: 1000, payment: AcuBalance::from_micro(2000) }),
+    ]).unwrap();
+    assert_eq!(c.state.balance(&v.account()), 150);
+    assert_eq!(c.state.total_workload, 14);
+    // testnet zero issuance budget: block reward rejected outright
+    assert!(c.state.distribute_block_reward(AcuBalance::from_micro(100), m.account(), v.account(), u.account()).is_err());
+    // subsidy capped by irreversible fees (150 burned): 100 ok, split 75/10/10/5
+    c.state.period_budget = AcuBalance::from_micro(1_000_000);
+    let (mm, vv, aa, st) = c.state.distribute_block_reward(AcuBalance::from_micro(100), m.account(), v.account(), u.account()).unwrap();
+    assert_eq!((mm, vv, aa, st), (AcuBalance::from_micro(75), AcuBalance::from_micro(10), AcuBalance::from_micro(10), AcuBalance::from_micro(5)));
+    assert!(c.state.check_conservation());
+}
+
+#[test]
+fn faucet_disabled() {
+    let v = Keypair::dev("v"); let u = Keypair::dev("u");
+    let dir = tmpdir("faucet");
+    let node = Arc::new(Mutex::new(Node::open(dir, vec![v.account()],
+        vec![(v.account(), AcuBalance::from_micro(10_000_000_000))], Some(v.clone())).unwrap()));
+    let n2 = node.clone();
+    std::thread::spawn(move || { let _ = serve_rpc("127.0.0.1:19104", n2); });
+    std::thread::sleep(Duration::from_millis(300));
+    let r1 = rpc_call("127.0.0.1:19104", "alkaid_faucet", json!({ "account": to_hex(&u.account()) })).unwrap();
+    assert!(r1.get("error").is_some(), "faucet disabled: {r1}");
+    assert!(r1["error"]["message"].as_str().unwrap().contains("faucet disabled"), "{r1}");
+    let bal = rpc_call("127.0.0.1:19104", "alkaid_balance", json!({ "account": to_hex(&u.account()) })).unwrap();
+    assert_eq!(bal["result"]["balance"], json!(0), "no free ACU issued: {bal}");
+    assert_eq!(bal["result"]["redeemable"], json!(0));
+    let stats = rpc_call("127.0.0.1:19104", "alkaid_stats", json!({})).unwrap();
+    assert_eq!(stats["result"]["height"], json!(0), "{stats}");
+    let orders = rpc_call("127.0.0.1:19104", "alkaid_orders", json!({})).unwrap();
+    assert_eq!(orders["result"]["reference_energy_per_acu"], json!(10), "{orders}");
+}
+
+#[test]
+fn snapshot_prune_and_restart_recovery() {
+    std::env::set_var("ALKAID_SNAPSHOT_EVERY", "5");
+    std::env::set_var("ALKAID_LOG_KEEP", "3");
+    let v = Keypair::dev("v"); let u = Keypair::dev("u"); let m = Keypair::dev("m");
+    let dir = tmpdir("snapshot");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(1_000_000))];
+    {
+        let mut n = Node::open(dir.clone(), vec![v.account()], alloc.clone(), Some(v.clone())).unwrap();
+        n.submit_tx(SignedTx::sign(&u, 0, Tx::Transfer { from: u.account(), to: m.account(), amount: AcuBalance::from_micro(777) })).unwrap();
+        for _ in 0..12 { n.produce().unwrap(); }
+        assert_eq!(n.chain.state.height, 12);
+    }
+    assert!(dir.join("snapshot.json").exists(), "snapshot written at height 10");
+    let log_lines = std::fs::read_to_string(dir.join("blocks.log")).unwrap().lines().count();
+    assert!(log_lines <= 5, "log pruned, got {log_lines} lines");
+    let mut n2 = Node::open(dir.clone(), vec![v.account()], alloc, Some(v)).unwrap();
+    assert_eq!(n2.chain.state.height, 12);
+    assert_eq!(n2.chain.state.balance(&m.account()), 777);
+    assert_eq!(n2.chain.state.nonce(&u.account()), 1);
+    assert!(n2.chain.state.check_conservation());
+    // chain continues from snapshot tip
+    n2.produce().unwrap();
+    assert_eq!(n2.chain.state.height, 13);
+    std::env::remove_var("ALKAID_SNAPSHOT_EVERY");
+    std::env::remove_var("ALKAID_LOG_KEEP");
+}
+
+#[test]
+fn m14_snapshot_signature_and_tamper_rejected() {
+    use alkaid_chain::node::{chain_from_snapshot, snapshot_json_signed};
+    let v = Keypair::dev("batch5-validator");
+    let u = Keypair::dev("batch5-user");
+    let mut c = Chain::genesis(vec![v.account()],
+        &[(u.account(), AcuBalance::from_micro(50_000))]);
+    c.produce_block(vec![]).unwrap();
+    let snap = snapshot_json_signed(&c, Some(&v));
+    assert!(snap["state_hash"].is_string() && snap["signature"].is_string());
+    let restored = chain_from_snapshot(&snap, vec![v.account()]).unwrap();
+    assert_eq!(restored.state.balance(&u.account()), 50_000);
+    // tamper a balance: hash mismatch -> rejected
+    let mut bad = snap.clone();
+    bad["balances"][alkaid_chain::crypto::to_hex(&u.account())] =
+        serde_json::json!(999_999);
+    assert!(chain_from_snapshot(&bad, vec![v.account()]).is_none());
+    // redeemable > balance invariant (recompute hash, no signature)
+    let mut bad2 = snap.clone();
+    bad2.as_object_mut().unwrap().remove("signature");
+    bad2.as_object_mut().unwrap().remove("signer");
+    bad2["redeemable"][alkaid_chain::crypto::to_hex(&u.account())] =
+        serde_json::json!(60_000);
+    let mut bare = bad2.clone();
+    bare.as_object_mut().unwrap().remove("state_hash");
+    bad2["state_hash"] = serde_json::json!(alkaid_chain::crypto::to_hex(
+        &alkaid_chain::crypto::sha256(
+            serde_json::to_string(&bare).unwrap().as_bytes())));
+    assert!(chain_from_snapshot(&bad2, vec![v.account()]).is_none());
+}

@@ -1,0 +1,11 @@
+target/
+__pycache__/
+*.pyc
+*.so
+*.key
+*.tar.gz
+shard-cache/
+backups/
+.alkaid-test-keys/
+*.log
+.DS_Store
