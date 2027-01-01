@@ -239,7 +239,13 @@ fn faucet_disabled() {
     let stats = rpc_call("127.0.0.1:19104", "alkaid_stats", json!({})).unwrap();
     assert_eq!(stats["result"]["height"], json!(0), "{stats}");
     let orders = rpc_call("127.0.0.1:19104", "alkaid_orders", json!({})).unwrap();
-    assert!(orders["result"]["reference_energy_per_acu"].is_null(), "{orders}");
+    // no official anchor/reference price is published anymore
+    assert!(orders["result"].get("reference_energy_per_acu").is_none(), "{orders}");
+    assert!(orders["result"]["floor_price_micro_per_acu"].is_null(), "{orders}");
+    assert_eq!(orders["result"]["orders"].as_array().unwrap().len(), 0);
+    let trades = rpc_call("127.0.0.1:19104", "alkaid_trades", json!({})).unwrap();
+    assert_eq!(trades["result"]["trades"].as_array().unwrap().len(), 0);
+    assert!(trades["result"]["last_price_micro_per_acu"].is_null(), "{trades}");
 }
 
 #[test]
@@ -299,4 +305,86 @@ fn m14_snapshot_signature_and_tamper_rejected() {
         &alkaid_chain::crypto::sha256(
             serde_json::to_string(&bare).unwrap().as_bytes())));
     assert!(chain_from_snapshot(&bad2, vec![v.account()]).is_none());
+}
+
+#[test]
+fn legacy_sell_order_bytes_and_snapshot_replay() {
+    use alkaid_chain::node::{chain_from_snapshot, snapshot_json_signed};
+    // Historical PlaceSellOrder wire bytes (tag 12, old field name):
+    // layout must decode to the same raw price under price_micro.
+    let seller = [9u8; 32];
+    let mut raw = vec![12u8];
+    raw.extend_from_slice(&7u64.to_le_bytes());
+    raw.extend_from_slice(&seller);
+    raw.extend_from_slice(&2000i64.to_le_bytes());
+    raw.extend_from_slice(&10_000i64.to_le_bytes()); // legacy raw value
+    let mut r = Reader::new(&raw);
+    let tx = decode_tx(&mut r).unwrap();
+    assert!(r.done());
+    match tx {
+        Tx::PlaceSellOrder { order_id, amount, price_micro, .. } => {
+            assert_eq!((order_id, amount.micro(), price_micro), (7, 2000, 10_000));
+        }
+        other => panic!("unexpected tx {other:?}"),
+    }
+    // re-encoding is byte-identical (block hashes / signatures stable)
+    let mut w = Writer(Vec::new());
+    encode_tx(&tx, &mut w);
+    assert_eq!(w.0, raw);
+
+    // Legacy snapshot: sell order under the pre-rename key, no
+    // trade_history key at all -> loads, price preserved raw.
+    let v = Keypair::dev("legacy-validator");
+    let u = Keypair::dev("legacy-seller");
+    let mut c = Chain::genesis(vec![v.account()],
+        &[(u.account(), AcuBalance::from_micro(50_000))]);
+    c.state.sell_orders.insert(3,
+        (u.account(), AcuBalance::from_micro(1000),
+         AcuBalance::from_micro(1000), 10_000));
+    // conservation: escrowed 1000 came out of the balance
+    *c.state.balances.get_mut(&u.account()).unwrap() =
+        AcuBalance::from_micro(49_000);
+    let mut snap = snapshot_json_signed(&c, Some(&v));
+    // rewrite to the legacy shape and re-hash (unsigned legacy path)
+    {
+        let obj = snap.as_object_mut().unwrap();
+        obj.remove("signature"); obj.remove("signer");
+        obj.remove("trade_history"); obj.remove("state_hash");
+        let order = &mut obj["sell_orders"][0];
+        let price = order["price_micro"].take();
+        let o = order.as_object_mut().unwrap();
+        o.remove("price_micro"); o.remove("price");
+        o.insert("price_energy_milli".into(), price);
+    }
+    let canon = serde_json::to_string(&snap).unwrap();
+    snap["state_hash"] = json!(to_hex(
+        &alkaid_chain::crypto::sha256(canon.as_bytes())));
+    let restored = chain_from_snapshot(&snap, vec![v.account()])
+        .expect("legacy snapshot must load");
+    assert_eq!(restored.state.sell_orders[&3].3, 10_000);
+    assert!(restored.state.trade_history.is_empty());
+    assert!(restored.state.check_conservation());
+}
+
+#[test]
+fn trade_history_snapshot_roundtrip() {
+    use alkaid_chain::node::{chain_from_snapshot, snapshot_json_signed};
+    let v = Keypair::dev("trade-validator");
+    let s = Keypair::dev("trade-seller");
+    let b = Keypair::dev("trade-buyer");
+    let mut c = Chain::genesis(vec![v.account()],
+        &[(s.account(), AcuBalance::from_micro(50_000))]);
+    c.produce_block(vec![Tx::MarkRedeemable {
+        who: s.account(), amount: AcuBalance::from_micro(5000) }]).unwrap();
+    c.produce_block(vec![Tx::PlaceSellOrder { order_id: 1,
+        seller: s.account(), amount: AcuBalance::from_micro(2000),
+        price_micro: 34_000_000 }]).unwrap();
+    c.produce_block(vec![Tx::FillSellOrder {
+        order_id: 1, buyer: b.account() }]).unwrap();
+    assert_eq!(c.state.trade_history.len(), 1);
+    let snap = snapshot_json_signed(&c, Some(&v));
+    let restored = chain_from_snapshot(&snap, vec![v.account()]).unwrap();
+    assert_eq!(restored.state.trade_history, c.state.trade_history);
+    assert_eq!(restored.state.balance(&b.account()), 2000);
+    assert!(restored.state.check_conservation());
 }

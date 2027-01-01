@@ -108,9 +108,9 @@ pub fn handle_rpc(node: &SharedNode, req: &Value) -> Value {
                 json!({ "height": sb.block.height, "hash": to_hex(&sb.block.hash()) })
             }
             "alkaid_faucet" => {
-                // Faucet permanently disabled (2026-12-27): free ACU could
-                // be farmed with bulk accounts and redeemed for NodeLoc
-                // energy. Miners earn ACU by inference; users buy ACU.
+                // Faucet permanently disabled (2026-12-27): free ACU
+                // could be farmed with bulk accounts. Miners earn ACU
+                // by inference; users buy ACU on the sell-order market.
                 return Err("faucet disabled: no free ACU; miners earn ACU by inference, users buy ACU".into());
             }
             "alkaid_stats" => {
@@ -134,14 +134,38 @@ pub fn handle_rpc(node: &SharedNode, req: &Value) -> Value {
                     "recent_settlements": recent, "unit": "micro-ACU" })
             }
             "alkaid_orders" => {
-                let orders: Vec<Value> = n.chain.state.sell_orders.iter()
+                // Order book, cheapest first. price_micro_per_acu =
+                // micro quote-units per ACU; quote unit is agreed
+                // off-chain, there is no official reference price.
+                let mut orders: Vec<Value> = n.chain.state.sell_orders.iter()
                     .map(|(id, (seller, amt, _red, price))| json!({
                         "order_id": id, "seller": to_hex(seller),
-                        "amount_micro": amt.micro(), "price_energy_milli_per_acu": price }))
+                        "amount_micro": amt.micro(),
+                        "price_micro_per_acu": price,
+                        "total_quote_micro": (*price as i128
+                            * amt.micro() as i128 / 1_000_000) as i64 }))
                     .collect();
+                orders.sort_by_key(|o| o["price_micro_per_acu"].as_i64().unwrap_or(i64::MAX));
                 let floor = n.chain.state.sell_orders.values().map(|o| o.3).min();
-                json!({ "orders": orders, "floor_price_energy_milli_per_acu": floor,
-                    "reference_energy_per_acu": null })
+                json!({ "orders": orders,
+                    "floor_price_micro_per_acu": floor,
+                    "quote": "micro quote-units per ACU; unit agreed off-chain, no official anchor" })
+            }
+            "alkaid_trades" => {
+                // Filled-trade price history, newest first.
+                let limit = params.get("limit").and_then(|v| v.as_u64())
+                    .unwrap_or(50).min(1000) as usize;
+                let trades: Vec<Value> = n.chain.state.trade_history.iter().rev()
+                    .take(limit)
+                    .map(|(oid, seller, buyer, amt, price, h)| json!({
+                        "order_id": oid, "seller": to_hex(seller),
+                        "buyer": to_hex(buyer), "amount_micro": amt.micro(),
+                        "price_micro_per_acu": price, "height": h }))
+                    .collect();
+                let last = n.chain.state.trade_history.last().map(|t| t.4);
+                json!({ "trades": trades,
+                    "last_price_micro_per_acu": last,
+                    "quote": "micro quote-units per ACU; unit agreed off-chain, no official anchor" })
             }
             "alkaid_miners" => json!({ "miners": n.chain.state.miners.iter()
                 .map(|(a, t)| json!({ "account": to_hex(a), "gpu_tier": t,

@@ -14,6 +14,69 @@ use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+/// P2P transport: TCP `host:port` or Unix socket `unix:/path`.
+/// Unix sockets let co-located validators mesh on hosts where only
+/// a few TCP ports may be bound (ct8 reserved ports); the wire
+/// protocol is identical.
+pub enum PeerStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl PeerStream {
+    pub fn connect(addr: &str) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        if let Some(path) = addr.strip_prefix("unix:") {
+            return Ok(PeerStream::Unix(UnixStream::connect(path)?));
+        }
+        Ok(PeerStream::Tcp(TcpStream::connect(addr)?))
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            PeerStream::Tcp(s) => Ok(PeerStream::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => Ok(PeerStream::Unix(s.try_clone()?)),
+        }
+    }
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            PeerStream::Tcp(s) => s.set_read_timeout(t),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => s.set_read_timeout(t),
+        }
+    }
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PeerStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => s.flush(),
+        }
+    }
+}
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +95,13 @@ pub struct Node {
     /// Current BFT round for the tip height (timeout-driven).
     bft_round: u64,
     bft_round_height: u64,
+    /// Fallback-proposer timing: when the tip last changed height.
+    /// If the rotation proposer is offline, the next validator in
+    /// rotation order may produce after ALKAID_FALLBACK_MS
+    /// (default 3000) of tip staleness, staggered by rotation
+    /// distance so live validators do not all fallback at once.
+    tip_height_seen: u64,
+    tip_since: std::time::Instant,
 }
 
 impl Node {
@@ -43,6 +113,7 @@ impl Node {
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let snap_path = data_dir.join("snapshot.json");
+        let mut rotated_from: Option<Vec<AccountId>> = None;
         let mut chain = if snap_path.exists() {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(&snap_path)?)
                 .expect("corrupt snapshot json");
@@ -56,6 +127,9 @@ impl Node {
                     .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                     .collect())
                 .unwrap_or_default();
+            if !snap_validators.is_empty() && snap_validators != validators {
+                rotated_from = Some(snap_validators.clone());
+            }
             let replay_set = if snap_validators.is_empty() {
                 validators.clone()
             } else { snap_validators };
@@ -87,10 +161,20 @@ impl Node {
         // set restarts finality (old-set votes no longer verify);
         // epoch checkpoints for set changes are not implemented yet.
         chain.bft.validators = crate::bft::BftEngine::new(validators).validators;
+        let tip_height_seen = chain.state.height;
         let mut node = Node { chain, allocations, mempool: Vec::new(),
             data_dir, keypair, outbox_votes: Vec::new(),
-            bft_round: 0, bft_round_height: 0 };
+            bft_round: 0, bft_round_height: 0,
+            tip_height_seen, tip_since: std::time::Instant::now() };
         node.replay_votes();
+        if rotated_from.is_some() {
+            // Persist the rotation immediately: snapshot now carries
+            // the new set at the current tip, so a restart before the
+            // next periodic snapshot does not replay new-set blocks
+            // under the old snapshot set (which would fail/panic).
+            // This also makes rollback (new set -> old set) symmetric.
+            node.write_snapshot()?;
+        }
         Ok(node)
     }
 
@@ -117,7 +201,11 @@ impl Node {
         let dst = self.data_dir.join("snapshot.json");
         {
             let mut f = std::fs::File::create(&tmp)?;
-            write!(f, "{}", snapshot_json_signed(&self.chain, self.keypair.as_ref()))?;
+            // Only sign if our key is in the current validator set;
+            // chain_from_snapshot rejects a signer outside the set.
+            let signer = self.keypair.as_ref()
+                .filter(|kp| self.chain.validators.contains(&kp.account()));
+            write!(f, "{}", snapshot_json_signed(&self.chain, signer))?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &dst)?;
@@ -167,12 +255,57 @@ impl Node {
         Ok(())
     }
 
+    /// Produce on our rotation turn, or as fallback proposer when
+    /// the tip has been stale long enough that the rotation
+    /// proposer is presumed offline (staggered by rotation
+    /// distance: the next validator waits 1x ALKAID_FALLBACK_MS,
+    /// the one after 2x, ...). Returns NotValidator when neither.
+    fn note_tip(&mut self) {
+        let h = self.chain.state.height;
+        if h != self.tip_height_seen {
+            self.tip_height_seen = h;
+            self.tip_since = std::time::Instant::now();
+        }
+    }
+
+    /// Age of the current tip (for block-interval pacing in main:
+    /// with N validators ticking independently, unpaced rotation
+    /// would produce ~N blocks per interval).
+    pub fn tip_age(&mut self) -> Duration {
+        self.note_tip();
+        self.tip_since.elapsed()
+    }
+
     pub fn produce(&mut self) -> Result<SignedBlock, TxError> {
+        let kp = self.keypair.clone().ok_or(TxError::NotValidator)?;
+        self.note_tip();
+        let expected = self.chain.next_validator();
+        if kp.account() != expected {
+            let set = &self.chain.validators;
+            let (Some(my_idx), Some(exp_idx)) = (
+                set.iter().position(|v| *v == kp.account()),
+                set.iter().position(|v| *v == expected),
+            ) else { return Err(TxError::NotValidator) };
+            let dist = (my_idx + set.len() - exp_idx) % set.len();
+            let fallback_ms: u64 = std::env::var("ALKAID_FALLBACK_MS").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(3000);
+            if self.tip_since.elapsed()
+                < Duration::from_millis(fallback_ms.saturating_mul(dist as u64)) {
+                return Err(TxError::NotValidator);
+            }
+        }
+        self.produce_any()
+    }
+
+    /// Produce regardless of rotation turn (fallback proposer;
+    /// caller enforces timing). Still requires set membership.
+    pub fn produce_any(&mut self) -> Result<SignedBlock, TxError> {
         let kp = self.keypair.clone().ok_or(TxError::NotValidator)?;
         let txs = std::mem::take(&mut self.mempool);
         match self.chain.produce_signed_block(&kp, txs.clone()) {
             Ok(sb) => {
                 self.persist(&sb).map_err(|_| TxError::BadBlock)?;
+                self.note_tip();
                 self.maybe_vote();
                 Ok(sb)
             }
@@ -183,6 +316,7 @@ impl Node {
     pub fn accept(&mut self, sb: SignedBlock) -> Result<(), TxError> {
         self.chain.accept_block(sb.clone())?;
         self.persist(&sb).map_err(|_| TxError::BadBlock)?;
+        self.note_tip();
         // drop mempool txs now included / nonce-consumed
         let state = &self.chain.state;
         self.mempool.retain(|t| t.nonce >= state.nonce(&t.signer));
@@ -364,9 +498,17 @@ pub fn snapshot_json_signed(chain: &Chain, signer: Option<&Keypair>) -> Value {
         "subsidy_paid": st.subsidy_paid.micro(),
         "period_budget": st.period_budget.micro(),
         "issued_in_period": st.issued_in_period.micro(),
+        // "price" kept alongside "price_micro" so an older binary
+        // rolled back onto a new snapshot still reads order prices.
         "sell_orders": st.sell_orders.iter().map(|(id, (seller, amt, red, price))| json!({
             "order_id": id, "seller": to_hex(seller), "amount": amt.micro(),
-            "redeemable": red.micro(), "price": price })).collect::<Vec<_>>(),
+            "redeemable": red.micro(), "price": price,
+            "price_micro": price })).collect::<Vec<_>>(),
+        "trade_history": st.trade_history.iter()
+            .map(|(oid, seller, buyer, amt, price, h)| json!({
+                "order_id": oid, "seller": to_hex(seller),
+                "buyer": to_hex(buyer), "amount": amt.micro(),
+                "price_micro": price, "height": h })).collect::<Vec<_>>(),
         "compute_credits": st.compute_credits.iter().map(|(id, (issuer, miner, holder, cap, expiry, coll, coll_red))| json!({
             "credit_id": id, "issuer": to_hex(issuer), "miner": to_hex(miner), "holder": to_hex(holder),
             "capacity": cap.micro(), "expiry_height": expiry,
@@ -497,11 +639,33 @@ pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chai
     st.issued_in_period = AcuBalance::from_micro(v["issued_in_period"].as_i64().unwrap_or(0));
     if let Some(a) = v["sell_orders"].as_array() {
         for o in a {
+            // Compat: current "price_micro", older "price", and the
+            // pre-rename legacy key all carry the raw i64 price.
+            let price = o["price_micro"].as_i64()
+                .or_else(|| o["price"].as_i64())
+                .or_else(|| o["price_energy_milli"].as_i64())
+                .unwrap_or(0);
             st.sell_orders.insert(o["order_id"].as_u64()?,
                 (parse_acct_hex(o["seller"].as_str()?)?,
                  AcuBalance::from_micro(o["amount"].as_i64()?),
                  AcuBalance::from_micro(o["redeemable"].as_i64().unwrap_or(0)),
-                 o["price"].as_i64().unwrap_or(0)));
+                 price));
+        }
+    }
+    // Compat: snapshots written before trade history existed have no
+    // "trade_history" key; they load with an empty history.
+    if let Some(a) = v["trade_history"].as_array() {
+        for t in a {
+            if let (Some(oid), Some(seller), Some(buyer)) = (
+                t["order_id"].as_u64(),
+                t["seller"].as_str().and_then(parse_acct_hex),
+                t["buyer"].as_str().and_then(parse_acct_hex)) {
+                st.trade_history.push((oid, seller, buyer,
+                    AcuBalance::from_micro(t["amount"].as_i64().unwrap_or(0)),
+                    t["price_micro"].as_i64()
+                        .or_else(|| t["price"].as_i64()).unwrap_or(0),
+                    t["height"].as_u64().unwrap_or(0)));
+            }
         }
     }
     if let Some(a) = v["compute_credits"].as_array() {
@@ -548,7 +712,7 @@ pub const P2P_MAX_LINE: usize = 1_048_576;
 pub const P2P_MAX_CONN: usize = 32;
 pub const P2P_PAGE: usize = 100;
 
-fn read_capped(reader: &mut BufReader<TcpStream>, line: &mut String) -> bool {
+fn read_capped(reader: &mut BufReader<PeerStream>, line: &mut String) -> bool {
     line.clear();
     match reader.by_ref().take((P2P_MAX_LINE + 1) as u64).read_line(line) {
         Ok(0) | Err(_) => false,
@@ -556,7 +720,7 @@ fn read_capped(reader: &mut BufReader<TcpStream>, line: &mut String) -> bool {
     }
 }
 
-fn handle_conn(stream: TcpStream, node: SharedNode) {
+fn handle_conn(stream: PeerStream, node: SharedNode) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
     let mut writer = stream;
@@ -619,6 +783,25 @@ fn handle_conn(stream: TcpStream, node: SharedNode) {
 }
 
 pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(path) = addr.strip_prefix("unix:") {
+        let _ = std::fs::remove_file(path); // stale socket from a dead process
+        let listener = UnixListener::bind(path)?;
+        let active = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            if let Ok(s) = stream {
+                if active.load(Ordering::Relaxed) >= P2P_MAX_CONN { continue; }
+                active.fetch_add(1, Ordering::Relaxed);
+                let n = node.clone();
+                let active = active.clone();
+                std::thread::spawn(move || {
+                    handle_conn(PeerStream::Unix(s), n);
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        }
+        return Ok(());
+    }
     let listener = TcpListener::bind(addr)?;
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -628,7 +811,7 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
             let n = node.clone();
             let active = active.clone();
             std::thread::spawn(move || {
-                handle_conn(s, n);
+                handle_conn(PeerStream::Tcp(s), n);
                 active.fetch_sub(1, Ordering::Relaxed);
             });
         }
@@ -639,7 +822,7 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
 /// Connect to a peer, sync blocks (longer chain wins via tip extension;
 /// full reorg uses Chain::sync_from when peer chain diverges), push ours.
 pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
-    let mut stream = TcpStream::connect(addr)?;
+    let mut stream = PeerStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let my_h = node.lock().unwrap().chain.state.height;
     writeln!(stream, "HELLO {my_h}")?;
@@ -712,7 +895,7 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
 /// with votes it cast in response (prevote on block accept,
 /// precommit on polka); the caller must feed them to its own node
 /// and/or forward them, otherwise they are lost.
-fn read_vote_replies(s: &TcpStream) -> Vec<SignedVote> {
+fn read_vote_replies(s: &PeerStream) -> Vec<SignedVote> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let mut reader = BufReader::new(match s.try_clone() {
         Ok(c) => c, Err(_) => return Vec::new() });
@@ -735,16 +918,16 @@ fn read_vote_replies(s: &TcpStream) -> Vec<SignedVote> {
 }
 
 pub fn gossip_block(addr: &str, sb: &SignedBlock) -> std::io::Result<Vec<SignedVote>> {
-    let mut s = TcpStream::connect(addr)?;
+    let mut s = PeerStream::connect(addr)?;
     writeln!(s, "BLOCK {}", to_hex(&encode_signed_block(sb)))?;
     Ok(read_vote_replies(&s))
 }
 pub fn gossip_tx(addr: &str, stx: &SignedTx) -> std::io::Result<()> {
-    let mut s = TcpStream::connect(addr)?;
+    let mut s = PeerStream::connect(addr)?;
     writeln!(s, "TX {}", to_hex(&encode_signed_tx(stx)))
 }
 pub fn gossip_vote(addr: &str, sv: &SignedVote) -> std::io::Result<Vec<SignedVote>> {
-    let mut s = TcpStream::connect(addr)?;
+    let mut s = PeerStream::connect(addr)?;
     writeln!(s, "VOTE {}", to_hex(&encode_vote(sv)))?;
     Ok(read_vote_replies(&s))
 }

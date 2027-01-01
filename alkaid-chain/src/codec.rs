@@ -72,8 +72,12 @@ pub fn encode_tx(tx: &Tx, w: &mut Writer) {
         }
         Tx::RedeemComputeCredit { credit_id, holder } => { w.u8(10); w.u64(*credit_id); w.acct(holder); }
         Tx::MarkRedeemable { who, amount } => { w.u8(11); w.acct(who); w.i64(amount.micro()); }
-        Tx::PlaceSellOrder { order_id, seller, amount, price_energy_milli } => {
-            w.u8(12); w.u64(*order_id); w.acct(seller); w.i64(amount.micro()); w.i64(*price_energy_milli); }
+        // Tag 12 wire layout is unchanged since introduction
+        // (order_id, seller, amount, price i64): historical blocks
+        // signed under the old field name decode/replay byte-identically;
+        // only the field name/unit label changed to price_micro.
+        Tx::PlaceSellOrder { order_id, seller, amount, price_micro } => {
+            w.u8(12); w.u64(*order_id); w.acct(seller); w.i64(amount.micro()); w.i64(*price_micro); }
         Tx::CancelSellOrder { order_id, seller } => { w.u8(13); w.u64(*order_id); w.acct(seller); }
         Tx::FillSellOrder { order_id, buyer } => { w.u8(14); w.u64(*order_id); w.acct(buyer); }
     }
@@ -112,7 +116,7 @@ pub fn decode_tx(r: &mut Reader) -> Option<Tx> {
         10 => Tx::RedeemComputeCredit { credit_id: r.u64()?, holder: r.acct()? },
         11 => Tx::MarkRedeemable { who: r.acct()?, amount: AcuBalance::from_micro(r.i64()?) },
         12 => Tx::PlaceSellOrder { order_id: r.u64()?, seller: r.acct()?,
-            amount: AcuBalance::from_micro(r.i64()?), price_energy_milli: r.i64()? },
+            amount: AcuBalance::from_micro(r.i64()?), price_micro: r.i64()? },
         13 => Tx::CancelSellOrder { order_id: r.u64()?, seller: r.acct()? },
         14 => Tx::FillSellOrder { order_id: r.u64()?, buyer: r.acct()? },
         _ => return None,

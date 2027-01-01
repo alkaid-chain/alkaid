@@ -9,6 +9,7 @@ from urllib.parse import urlparse, parse_qs
 from .core import Network, Miner
 from .lease import LeaseBook, PARAMS as LEASE_PARAMS
 from .shard_gateway import ShardBook
+from . import market as _market
 from . import shard as _shard
 
 shard_book = ShardBook()
@@ -529,18 +530,35 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/lease/offers":
             lease_book.sweep_probe_timeouts(net)
             return self._json(200, lease_book.public())
-        if u.path in ("/chain-stats", "/chain-orders"):
-            # same-origin proxy so the HTTPS site can show live chain state
+        if u.path in ("/chain-stats", "/chain-orders",
+                      "/market/orderbook", "/market/trades"):
+            # same-origin proxy so the HTTPS site can show live chain
+            # state; order book/trades are normalized to price_micro
+            # (legacy node fields converted at this boundary).
             try:
                 from .chain import Chain, Keypair
                 rpc = os.environ.get("ALKAID_RPC",
                                      "http://rpc.generalintelligence.top:25748/")
                 c = Chain(rpc, Keypair(b"\x01" * 32))
-                method = ("alkaid_stats" if u.path == "/chain-stats"
-                          else "alkaid_orders")
-                return self._json(200, c.call(method))
+                if u.path == "/chain-stats":
+                    return self._json(200, c.call("alkaid_stats"))
+                if u.path == "/market/trades":
+                    try:
+                        limit = max(1, min(1000,
+                                           int(q.get("limit", ["50"])[-1])))
+                    except ValueError:
+                        limit = 50
+                    try:
+                        raw = c.call("alkaid_trades", {"limit": limit})
+                    except Exception:
+                        raw = {"trades": []}  # node predates trades RPC
+                    return self._json(200, _market.normalize_trades(raw))
+                raw = c.call("alkaid_orders")
+                return self._json(200, _market.normalize_orderbook(raw))
             except Exception as e:
                 return self._json(502, {"error": str(e)[:200]})
+        if u.path == "/market/channels":
+            return self._json(200, _market.channels_public())
         if u.path == "/shard/spec":
             man = None
             ref = shard_book.reference()
@@ -597,6 +615,21 @@ class H(BaseHTTPRequestHandler):
             return self._do_POST()
     def _do_POST(self):
         d = self._body()
+        if self.path == "/market/buy-intent":
+            # Validation + payment instructions only: collects no
+            # payment, submits no tx, marks nothing redeemable.
+            try:
+                from .chain import Chain, Keypair
+                rpc = os.environ.get("ALKAID_RPC",
+                                     "http://rpc.generalintelligence.top:25748/")
+                c = Chain(rpc, Keypair(b"\x01" * 32))
+                book = _market.normalize_orderbook(c.call("alkaid_orders"))
+            except Exception as e:
+                return self._json(502, {"error": str(e)[:200]})
+            code, payload = _market.buy_intent(
+                book, d.get("order_id"), d.get("buyer_account", ""),
+                d.get("channel", "none"))
+            return self._json(code, payload)
         if self.path == "/miner/register":
             token = d.get("token") or self.headers.get("X-Miner-Token", "")
             err = _check_owner_signature(d) or _check_miner_token(
@@ -686,7 +719,7 @@ class H(BaseHTTPRequestHandler):
                 shard_book.register(
                     d["id"], d["owner"], d["ranges"],
                     d.get("embed", False), d.get("head", False),
-                    d.get("bond_contract_id"))
+                    d.get("bond_contract_id"), d.get("endpoint"))
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             _persist()
@@ -701,7 +734,21 @@ class H(BaseHTTPRequestHandler):
                     d["miner_id"], d["job_id"], int(d["step"]),
                     int(d["block_idx"]), d.get("output_b64"),
                     d.get("next_token"), d.get("logits_hash"),
-                    audit=bool(d.get("audit")))
+                    audit=bool(d.get("audit")),
+                    claimed_input_hash=d.get("input_hash"),
+                    claimed_output_hash=d.get("output_hash"))
+            except KeyError as e:
+                return self._json(404, {"error": str(e)})
+            return self._json(200, r)
+        if self.path == "/shard/reject":
+            err = _check_shard_session(d.get("miner_id", ""),
+                                       self.headers.get("X-Miner-Token", ""))
+            if err: return self._json(401, {"error": err})
+            try:
+                r = shard_book.reject(
+                    d["miner_id"], d["job_id"], int(d["step"]),
+                    int(d["block_idx"]), d.get("reason", ""),
+                    d.get("got_input_hash"))
             except KeyError as e:
                 return self._json(404, {"error": str(e)})
             return self._json(200, r)

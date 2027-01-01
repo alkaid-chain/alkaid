@@ -38,7 +38,10 @@ def test_identity_audit():
     mid = job.assigned[0]
     r = b.complete(mid, job.id, 0, 0, next_token=42,
                    logits_hash="ab" * 32)
-    assert r.get("auditing"), r
+    # async audit: delivery completes immediately, audit in parallel
+    assert r["accepted"] and r["audit"] == "pending", r
+    assert job.status == "done" and job.settle_held
+    assert len(job.pending_audits) == 1
     wrong = [m for m in ("m0", "m1", "m2")
              if m not in (mid, job.pending_auditor)][0]
     r = b.complete(wrong, job.id, 0, 0, next_token=42,
@@ -47,6 +50,7 @@ def test_identity_audit():
     r = b.complete(job.pending_auditor, job.id, 0, 0, next_token=42,
                    logits_hash="ab" * 32, audit=True)
     assert r["accepted"] and r["audit_ok"], r
+    assert not job.settle_held and job.settlements
     print("identity audit ok")
 
 def test_deferred_audit_holds_settle_then_releases():
@@ -58,6 +62,7 @@ def test_deferred_audit_holds_settle_then_releases():
     b.register("m9", "owner9", [[0, 24]], True, True)
     task = b.poll("m9")
     assert task and task["kind"] == "shard_retro_audit", task
+    assert "expected_output_hash" not in task, task
     # wrong auditor rejected
     r = b.complete("m0", job.id, 0, 0, next_token=42,
                    logits_hash="ab" * 32, audit=True)

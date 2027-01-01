@@ -1,7 +1,7 @@
 # 摇光 Alkaid 测试网
 
-定位：测试网 ACU 可按 1 ACU = 10 NodeLoc 能量申请兑换（HEXUXIU
-个人托底、限额待定），因此有价值；先跑通「矿工注册校准 → 推理 →
+定位：ACU 独立计价、无官方参考价、不承诺兑换，价格由卖单
+市场成交产生（见 ../BUY-ACU.md）；先跑通「矿工注册校准 → 推理 →
 链上结算」，
 积累矿工与空投凭证记账（可选，链上 settled_tasks 即凭证）。
 设计借鉴（他批准全抄/都借鉴）：
@@ -46,12 +46,12 @@ ACU = 14 micro-ACU。矿工实际消耗优化 10 倍，W 不变，省下的是
 未来计算兑换凭证（容量承诺+担保+期限+违约罚没，承诺容量经显式
 担保换算后 ≤ 矿工质押，容量不重复出售）。
 
-初期价值锚定版：**1 ACU = 10 NodeLoc 社区能量**。官网提供兑换
-入口/申请流程，能量从 HEXUXIU 个人钱包转出、由他个人托底；
-测试网 ACU 因此有价值。限额（单人/总量/周期）待定，真实转账
-对接 NodeLoc 支付接口待确认，现阶段人工审核转账，不自动动钱包。
-TTB 只是市场买家之一，其他人也可以成为买家。代码参数
-`NODELOC_ENERGY_PER_ACU = Some((10, 1))`。
+计价（2027-01-01 起，旧锚已清）：**ACU 独立计价，没有官方
+参考价、没有价格锚、不承诺兑换**。价格只由卖单市场与成交
+历史产生；卖单价格字段 `price_micro`（micro 计价单位/ACU），
+计价单位由买卖双方链下约定。买入通道见 ../BUY-ACU.md：
+订单簿/成交价公开，法币/USDT 通道为可插拔接口、尚未接入、
+不收款。
 
 关键约束（链代码已落地）：
 - 只有 V=1（canary/TOPLOC/随机重执行通过）且真实付费托管的任务
@@ -101,7 +101,7 @@ C_ref 按激活参数算（2×激活参/token），注意力二次项初版不�
   质量分进结算（Q 与履约 L 进 P_paid 与 W，见上五层模型）。
 - **价格低**：矿工直连省中间商，费用 85% 给矿工。
   定价目标：DeepSeek 官方价以下。参考价表只用人民币作服务价格
-  标尺；ACU 兑换锚为 1 ACU = 10 NodeLoc 能量，不另预设法币价格：
+  标尺；ACU 本身不预设任何兑换价/法币价，价格由市场成交产生：
 
   | 模型档 | DeepSeek 官方（¥/1M token，入/出） | 摇光目标价 | 依据 |
   |---|---|---|---|
@@ -142,21 +142,22 @@ C_ref 按激活参数算（2×激活参/token），注意力二次项初版不�
 ## 无水龙头、零区块奖励、来源区分（2026-12-27 紧急修复）
 
 - **水龙头已关闭**：`alkaid_faucet` 公网直接拒绝。免费 ACU 可被
-  批量建账户刷走再兑 NodeLoc 能量，故不给。矿工推理赚 ACU，
-  用户买 ACU 下单。
+  批量建账户刷走，故不给。矿工推理赚 ACU，用户买 ACU 下单。
 - **区块奖励为零**：测试网发行预算 B_t=0，`IssueReward` 与区块
   奖励分配一律拒绝增发；1 秒一块只记账，矿工收入只来自真实订单。
 - **来源区分**：账本分可兑（redeemable）/不可兑子余额。创世分配、
   历史水龙头、系统发放均为不可兑；只有真实付费订单结算赚得的
-  ACU、或真金买入后经验证者 `MarkRedeemable` 标记的 ACU 可兑
-  NodeLoc 能量。转账/托管/结算按来源传递，免费 ACU 洗不成可兑
-  （免费托管结算给小号矿工，收入仍不可兑）。兑换审核只认
-  `alkaid_balance` 的 `redeemable` 字段。
-- **卖单市场**：`PlaceSellOrder` 只许挂可兑 ACU（托管上链），
-  买家链下付 NodeLoc 能量、人工确认后验证者 `FillSellOrder`
-  放行；`CancelSellOrder` 撤单退款。RPC `alkaid_orders` 查挂单
-  与地板价，`alkaid_stats` 查高度/模型/矿工/总量/最近结算。
-  参考价 1 ACU = 10 能量，不自动动钱包。
+  ACU、或真金买入后经验证者 `MarkRedeemable` 标记的 ACU 为
+  可赎回来源（可挂卖单）。转账/托管/结算按来源传递，免费 ACU
+  洗不成可兑（免费托管结算给小号矿工，收入仍不可兑）。卖单
+  只认 `alkaid_balance` 的 `redeemable` 字段。
+- **卖单市场**：`PlaceSellOrder` 只许挂可兑 ACU（托管上链，
+  `price_micro` 自报计价单位/ACU），买家链下付款、人工确认后
+  验证者 `FillSellOrder` 放行并记入成交历史；
+  `CancelSellOrder` 撤单退款。RPC `alkaid_orders` 查订单簿与
+  地板价、`alkaid_trades` 查成交价历史，网关
+  `/gateway/market/orderbook|trades|channels|buy-intent`
+  对外发布。无官方参考价，不自动动钱包。
 
 ## 矿工接入步骤
 
@@ -175,7 +176,7 @@ C_ref 按激活参数算（2×激活参/token），注意力二次项初版不�
 
 - RPC：`http://rpc.generalintelligence.top:25748/ （备用 http://s1.ct8.pl:25748/）`（JSON-RPC POST），P2P：`node.generalintelligence.top:53330 （备用 s1.ct8.pl:53330）`
 - 验证者/运营账户：`7cb783fe8b931640249bda74cdbcd01a0fcae31df2180477d3082335c43aeb4c`
-  （dev 种子派生，仅测试网；测试 ACU 可按上兑换 NodeLoc 能量）
+  （旧记录，验证者已轮换；以链上实际为准）
 - 部署：`~/alkaid/`（二进制+data+run.sh+node.log），cron `*/5` 保活，
   日志 1MB 轮转，RSS ~3.2MB
 - RPC 保护：produceBlock 默认禁用（`ALKAID_ALLOW_PRODUCE=1` 才开），
@@ -207,9 +208,9 @@ cargo build --release --target x86_64-unknown-freebsd
 
 原生货币与计量单位同名 **ACU（Alkaid Compute Unit，算力单位）**，
 但类型系统分离：`AcuWorkload` 只记标准工作量，`AcuBalance` 才是
-支付/结算/质押资产，Compute Credit 是未来计算兑换凭证。初期价值
-锚 NodeLoc 社区能量：1 ACU = 10 能量，官网申请、HEXUXIU 个人
-钱包转能量托底（限额待定，暂人工转账），TTB 只是买家之一。
+支付/结算/质押资产，Compute Credit 是未来计算兑换凭证。
+（2027-01-01 更新：旧价值锚已清，ACU 独立计价、价格由卖单
+市场成交产生，不承诺兑换，见上。）
 
 ### 帕累托前沿竞争
 矿工在价格/延迟/质量/可靠性/隐私多目标上竞争，协议维护帕累托前沿，

@@ -73,12 +73,9 @@ let slash_never_negative (stake amount:int)
      be added, assigned, or compared without an explicit named
      conversion. Compute Credit is a future capacity claim
      (commitment + collateral + expiry + default slash).
-   Initial value anchor: 1 ACU = 10 NodeLoc community energy,
-     redeemable via the website and personally backed by HEXUXIU
-     (energy transferred from his wallet; limits TBD; transfer is
-     manual until a NodeLoc payment integration is confirmed).
-     Testnet ACU therefore has value. TTB is only one possible
-     market buyer. NODELOC_ENERGY_PER_ACU = Some((10, 1)).
+   Pricing: ACU has no official price anchor and no guaranteed
+     redemption; price comes only from sell-order trades, quote
+     unit agreed off-chain. (Comment only; no proof depends on it.)
    Axiom: if inference cost falls 1e6x, the economy still works,
      because reward follows verified outcomes and market price,
      never actual consumption. *)

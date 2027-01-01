@@ -321,3 +321,81 @@ fn four_node_tcp_gossip_finalizes_one_silent_and_restart() {
     assert_eq!(reopened.chain.bft.finalized_hash, sb2.block.hash());
     assert!(reopened.chain.state.check_conservation());
 }
+
+#[test]
+fn validator_set_rotation_restart_and_rollback() {
+    // Production switch shape: 1 validator -> 4 validators on the
+    // same data dir, produce under the new set, restart (must not
+    // replay new-set blocks under the old snapshot set), then roll
+    // back to the single validator and restart again.
+    let kps = validators();
+    let set4: Vec<_> = kps.iter().map(|k| k.account()).collect();
+    let dir = tmpdir("rotate");
+    {
+        let mut n = Node::open(dir.clone(), vec![kps[0].account()],
+            alloc(), Some(kps[0].clone())).unwrap();
+        for _ in 0..3 { n.produce().unwrap(); }
+        n.write_snapshot().unwrap();
+        assert_eq!(n.chain.state.height, 3);
+    }
+    {
+        // Rotate to 4: historical blocks replay under snapshot set.
+        let mut n = Node::open(dir.clone(), set4.clone(),
+            alloc(), Some(kps[1].clone())).unwrap();
+        assert_eq!(n.chain.state.height, 3);
+        assert_eq!(n.chain.validators.len(), 4);
+        // Heights 4..=7 rotate through all four proposers; this node
+        // (v1) produces its turn + fallback for the others via
+        // produce_any (timing stagger is Node::produce's job).
+        for _ in 0..4 { n.produce_any().unwrap(); }
+        assert_eq!(n.chain.state.height, 7);
+    }
+    {
+        // Restart under the 4-set: snapshot was persisted at rotation
+        // time, so new-set blocks in blocks.log replay cleanly.
+        let n = Node::open(dir.clone(), set4.clone(),
+            alloc(), Some(kps[2].clone())).unwrap();
+        assert_eq!(n.chain.state.height, 7);
+        assert!(n.chain.state.check_conservation());
+    }
+    {
+        // Rollback to single validator, produce, restart again.
+        let mut n = Node::open(dir.clone(), vec![kps[0].account()],
+            alloc(), Some(kps[0].clone())).unwrap();
+        assert_eq!(n.chain.state.height, 7);
+        n.produce().unwrap();
+        assert_eq!(n.chain.state.height, 8);
+        assert_eq!(n.chain.finalized_height(), 8, "quorum=1 finalizes");
+    }
+    let n = Node::open(dir, vec![kps[0].account()],
+        alloc(), Some(kps[0].clone())).unwrap();
+    assert_eq!(n.chain.state.height, 8);
+}
+
+#[test]
+fn fallback_proposer_when_rotation_validator_offline() {
+    // v0 is rotation proposer for height 1 but offline; v1 must be
+    // able to produce after the fallback delay, and the block must
+    // be accepted by the other live validators. Non-members never.
+    std::env::set_var("ALKAID_FALLBACK_MS", "50");
+    let kps = validators();
+    let set: Vec<_> = kps.iter().map(|k| k.account()).collect();
+    let dirs: Vec<PathBuf> = (0..4).map(|i| tmpdir(&format!("fb{i}"))).collect();
+    let mut nodes: Vec<Node> = (0..4).map(|i|
+        Node::open(dirs[i].clone(), set.clone(), alloc(),
+            Some(kps[i].clone())).unwrap()).collect();
+    // Immediately: not v1's turn and tip is fresh -> refused.
+    assert!(nodes[1].produce().is_err());
+    std::thread::sleep(Duration::from_millis(80));
+    let sb = nodes[1].produce().unwrap();
+    assert_eq!(sb.block.height, 1);
+    assert_eq!(sb.block.validator, kps[1].account());
+    for i in [2usize, 3] { nodes[i].accept(sb.clone()).unwrap(); }
+    // Outsider block rejected even with a valid signature.
+    let outsider = Keypair::dev("bft-outsider");
+    let bad = SignedBlock::sign(&outsider, Block {
+        height: 2, parent_hash: sb.block.hash(),
+        validator: outsider.account(), txs: vec![] });
+    assert_eq!(nodes[2].accept(bad), Err(TxError::NotValidator));
+    std::env::remove_var("ALKAID_FALLBACK_MS");
+}

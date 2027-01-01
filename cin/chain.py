@@ -316,3 +316,99 @@ def bond_status(contract_id):
                          "http://rpc.generalintelligence.top:25748/")
     return Chain(rpc, Keypair(b"\x01" * 32)).call(
         "alkaid_bond", {"contract_id": contract_id})
+
+# --- synchronous buyer helpers (decentralized client, cin/client.py) ---
+# Same tx codec / signing as the async gateway worker above. These are
+# explicit, caller-driven escrow/settle: the client escrows BEFORE
+# dispatching shard work and settles only after hash-chain (and any
+# audit) verification passes. Nothing here marks ACU redeemable; the
+# source of the buyer's balance decides that on-chain.
+
+def escrow_tx(task_id, payer, amount, deadline_height=0):
+    return _escrow_tx(task_id, payer, amount, deadline_height)
+
+def settle_tx(task_id, payer, miner, model_id, version, in_tok, out_tok,
+              payment, rep=950):
+    return _settle_tx(task_id, payer, miner, model_id, version,
+                      in_tok, out_tok, payment, rep=rep)
+
+def refund_tx(task_id, payer):
+    return _refund_tx(task_id, payer)
+
+def register_miner_tx(who, stake_micro=0, gpu_tier=1):
+    return b"\x05" + who + struct.pack("<qQ", int(stake_micro),
+                                       int(gpu_tier))
+
+def register_model_tx(model_id, version, total_params,
+                      moe_active_permille, attn_flops_per_token,
+                      precision_tier, weights_hash_hex):
+    return (b"\x06" + struct.pack("<Q", int(model_id))
+            + struct.pack("<Q", int(version))
+            + struct.pack("<qqq", int(total_params),
+                          int(moe_active_permille),
+                          int(attn_flops_per_token))
+            + struct.pack("<Q", int(precision_tier))
+            + bytes.fromhex(weights_hash_hex))
+
+def load_keypair(key_path):
+    seed = bytes.fromhex(
+        open(key_path).read().strip().splitlines()[0].strip())
+    if len(seed) != 32:
+        raise ValueError("key file seed must be 32 bytes hex")
+    return Keypair(seed)
+
+class Buyer:
+    """Synchronous escrow/settle/refund from one buyer key.
+
+    One Buyer = one signer; submit() serializes on the chain nonce,
+    so a single client process must not share a Buyer across threads
+    without the internal lock (provided)."""
+
+    def __init__(self, rpc, key_path=None, seed=None):
+        kp = load_keypair(key_path) if key_path else Keypair(seed)
+        self.chain = Chain(rpc, kp)
+        self.account = kp.account
+        self.account_hex = kp.account.hex()
+        self._lock = threading.Lock()
+
+    def _submit(self, tx_bytes):
+        with self._lock:
+            before = self.chain.height()
+            nonce = self.chain.submit(tx_bytes)
+            return {"nonce": nonce, "height_before": before,
+                    "height_after": self.chain.height()}
+
+    def balance(self):
+        return self.chain.call(
+            "alkaid_balance", {"account": self.account_hex})
+
+    def escrow(self, task_id, amount_micro, deadline_blocks=600):
+        deadline = self.chain.height() + int(deadline_blocks)
+        info = self._submit(_escrow_tx(int(task_id), self.account,
+                                       int(amount_micro), deadline))
+        return {**info, "task_id": int(task_id),
+                "amount_micro": int(amount_micro),
+                "deadline_height": deadline}
+
+    def settle(self, task_id, miner_owner_hex, payment_micro,
+               in_tok, out_tok, model_id=19, version=3, rep=950):
+        # W floor padding, same rule as the gateway worker: declared
+        # in_tokens are padded so workload >= 1 micro-ACU; the padded
+        # tokens are not charged (payment is fixed by escrow).
+        out_tok = max(1, int(out_tok))
+        in_tok = max(int(in_tok), MIN_TOKENS - out_tok)
+        info = self._submit(_settle_tx(
+            int(task_id), self.account,
+            bytes.fromhex(miner_owner_hex), int(model_id), int(version),
+            in_tok, out_tok, int(payment_micro), rep=rep))
+        return {**info, "task_id": int(task_id),
+                "miner": miner_owner_hex.lower(),
+                "payment_micro": int(payment_micro),
+                "in_tokens_declared": in_tok, "out_tokens": out_tok,
+                "model_id": int(model_id), "model_version": int(version)}
+
+    def refund(self, task_id):
+        """Refund an escrow after its deadline height (chain enforces
+        the deadline; calling early is rejected on-chain)."""
+        info = self._submit(_refund_tx(int(task_id), self.account))
+        return {**info, "task_id": int(task_id), "refunded": True}

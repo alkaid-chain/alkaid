@@ -67,7 +67,8 @@ MODEL_QUALITY = {"embeddinggemma-2": 0.2, "qwen3-32b-a3b": 1.0, "deepseek-v4.1-f
                  "minicpm-v-4.7-1b": 0.5, "minicpm-v-4.7-35b-a3b": 1.0,
                  "minicpm-o-4.5": 0.95, "minicpm-ocr-1.0": 0.4,
                  "qwen4-35b-a3b": 1.2, "qwen4-35b-a3b-fp8": 1.2}
-# energy credits per 1M quality-weighted tokens (restricted, non-withdrawable)
+# restricted credits per 1M quality-weighted tokens (non-withdrawable;
+# gateway-internal credit ledger, not an ACU price anchor)
 CREDIT_PER_MTOK = 100.0
 
 @dataclass
@@ -164,7 +165,7 @@ def make_canary_prompt(rng=None):
             str(n * (n - 1) // 2))
 
 class Ledger:
-    """Restricted energy credits, integer micro-credits internally.
+    """Restricted gateway credits, integer micro-credits internally.
 
     Balances only change through the F* adjudication core (reward/canary)
     or explicit seed credit(); the core guarantees never-negative."""

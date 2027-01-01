@@ -96,6 +96,21 @@ def load_config(argv=None, env=None):
                    help="HF safetensors path to build the cache from")
     a.add_argument("--shard-bond-contract", type=int, default=None,
                    help="on-chain bond contract_id locked for shard work")
+    a.add_argument("--shard-serve", type=int, default=None,
+                   help="direct-serve shard blocks on this port for "
+                        "decentralized clients (cin.client); no gateway "
+                        "polling needed")
+    a.add_argument("--shard-host", default=None,
+                   help="bind host for --shard-serve (default 127.0.0.1)")
+    a.add_argument("--shard-endpoint",
+                   help="public base URL of this miner's shard endpoint, "
+                        "announced to the gateway directory so clients "
+                        "can discover and call it directly")
+    a.add_argument("--shard-serve-token",
+                   help="require this X-Shard-Token on direct block calls")
+    a.add_argument("--shard-c-bin",
+                   help="path to shard-c C engine binary "
+                        "(default: CIN_SHARD_C_BIN env or miner.json)")
     args = a.parse_args(argv)
     cfg = argparse.Namespace(
         gateway=pick(args.gateway, "CIN_GATEWAY", "gateway"),
@@ -118,16 +133,34 @@ def load_config(argv=None, env=None):
                            "shard_weights"),
         shard_bond_contract=(args.shard_bond_contract
                              if args.shard_bond_contract is not None
-                             else file_cfg.get("shard_bond_contract")))
+                             else file_cfg.get("shard_bond_contract")),
+        shard_serve=(args.shard_serve if args.shard_serve is not None
+                     else file_cfg.get("shard_serve")),
+        shard_host=pick(args.shard_host, "CIN_SHARD_HOST",
+                        "shard_host", "127.0.0.1"),
+        shard_endpoint=pick(args.shard_endpoint, "CIN_SHARD_ENDPOINT",
+                            "shard_endpoint"),
+        shard_serve_token=pick(args.shard_serve_token,
+                               "CIN_SHARD_SERVE_TOKEN",
+                               "shard_serve_token"),
+        shard_c_bin=pick(args.shard_c_bin, "CIN_SHARD_C_BIN",
+                         "shard_c_bin"))
     models = pick(args.models, "CIN_MODELS", "models")
     cfg.models = ([m.strip() for m in models.split(",") if m.strip()]
                   if isinstance(models, str) else list(models or []))
     if cfg.vram is not None: cfg.vram = float(cfg.vram)
+    if cfg.shard_serve:
+        cfg.shard = True
     if cfg.shard and not cfg.models:
         cfg.models = ["minicpm5-1b-shard"]
-    if not cfg.gateway or not cfg.owner or not cfg.models:
-        a.error("need gateway, owner, models (CLI flags, CIN_* env, or --config file)")
-    cfg.gateway = cfg.gateway.rstrip("/"); cfg.engine = cfg.engine.rstrip("/")
+    if not cfg.owner or not cfg.models or (not cfg.gateway
+                                           and not cfg.shard_serve):
+        a.error("need gateway (unless --shard-serve), owner, models "
+                "(CLI flags, CIN_* env, or --config file)")
+    cfg.gateway = (cfg.gateway or "").rstrip("/")
+    cfg.engine = cfg.engine.rstrip("/")
+    if cfg.shard_endpoint:
+        cfg.shard_endpoint = cfg.shard_endpoint.rstrip("/")
     if not cfg.gpu or cfg.vram is None:
         name, vram = detect_gpu()
         cfg.gpu = cfg.gpu or name or "unknown"
@@ -459,6 +492,36 @@ class MinerClient:
         self.log("miner stopped")
         return 0
 
+def verify_hop(task, inp):
+    """Verify a shard task's input against its hash-chain proof
+    before computing. Returns (ok, reason): the input bytes must
+    hash to input_hash, and for block_idx > 0 they must be exactly
+    the previous block's output committed by prev_hash =
+    block_hash(prev_prev_hash, block_idx-1, prev_input, input) --
+    so an input altered (or swapped) in transit is refused, never
+    computed on. Tasks without proof fields (old gateway) pass the
+    checks that are present."""
+    import hashlib as _hl, struct as _st
+    ih = task.get("input_hash")
+    if ih and _hl.sha256(inp).hexdigest() != ih:
+        return False, "input_hash mismatch"
+    bi = int(task.get("block_idx", 0))
+    if bi > 0 and task.get("prev_hash"):
+        prev_prev = task.get("prev_prev_hash") or ""
+        prev_ih = task.get("prev_input_hash") or ""
+        if not prev_ih:
+            return False, "missing prev_input_hash chain proof"
+        h = _hl.sha256()
+        h.update(bytes.fromhex(prev_prev) if prev_prev
+                 else b"\x00" * 32)
+        h.update(_st.pack("<q", bi - 1))
+        h.update(bytes.fromhex(prev_ih))
+        h.update(inp)
+        if h.hexdigest() != task["prev_hash"]:
+            return False, "prev_hash chain mismatch"
+    return True, ""
+
+
 class ShardMinerClient:
     """Shard mode: claim integer layer blocks, compute, submit output
     + hash. No engine, no GPU needed; weights are the int16 cache
@@ -508,6 +571,10 @@ class ShardMinerClient:
 
     def request_stop(self, *_):
         self.stop = True
+        server = getattr(self, "_server", None)
+        if server is not None:
+            import threading as _th
+            _th.Thread(target=server.shutdown, daemon=True).start()
 
     def _gw(self, url, data=None, timeout=30):
         token = getattr(self.cfg, "token", None)
@@ -520,7 +587,11 @@ class ShardMinerClient:
         body = {"id": self.mid, "owner": self.cfg.owner,
                 "ranges": [list(r) for r in self.ranges],
                 "embed": self.embed, "head": self.head,
-                "bond_contract_id": self.cfg.shard_bond_contract}
+                "bond_contract_id": self.cfg.shard_bond_contract,
+                # Direct endpoint announcement: the gateway is only a
+                # discovery directory here; decentralized clients call
+                # this URL themselves and settle on-chain themselves.
+                "endpoint": getattr(self.cfg, "shard_endpoint", None)}
         key_file = getattr(self.cfg, "key_file", None)
         if key_file:
             from .chain import Keypair
@@ -541,7 +612,8 @@ class ShardMinerClient:
         Raises on any failure so the caller can fall back to Python."""
         import json as _json, tempfile
         a, b = task["layers"]
-        bin_path = os.environ["CIN_SHARD_C_BIN"]
+        bin_path = (getattr(self.cfg, "shard_c_bin", None)
+                    or os.environ["CIN_SHARD_C_BIN"])
         with tempfile.TemporaryDirectory() as td:
             out_path = os.path.join(td, "out.bin")
             cmd = [bin_path, "block", "--cache", self.cfg.shard_cache,
@@ -568,66 +640,217 @@ class ShardMinerClient:
             with open(out_path, "rb") as f:
                 return f.read(), None, None
 
-    def run_task(self, task):
-        import base64 as _b64, json as _json
+    def compute_block(self, task, inp):
+        """Compute one shard block. Returns dict with output_b64 (or
+        next_token+logits_hash for head), output_hash (hash-chain head
+        for this block, given task prev_hash/block_idx) and engine
+        ("c" | "python"). Shared by gateway polling and direct serve;
+        C engine when configured (install.sh sets CIN_SHARD_C_BIN /
+        miner.json shard_c_bin), Python reference fallback on C
+        failure unless CIN_SHARD_C_STRICT=1."""
+        import base64 as _b64, json as _json, struct as _struct
         S = self.S
         a, b = task["layers"]
-        inp = _b64.b64decode(task["input_b64"])
         t0 = time.time()
-        body = {"miner_id": self.mid, "job_id": task["job_id"],
-                "step": task["step"], "block_idx": task["block_idx"],
-                "audit": task.get("kind") == "shard_audit"}
-        if os.environ.get("CIN_SHARD_C_BIN"):
-            # Opt-in C engine; default (env unset) is the Python path
-            # below, unchanged. On C failure fall back to Python (the
-            # reference) unless CIN_SHARD_C_STRICT=1.
+        out = nxt = logits_hash = None
+        engine = "python"
+        c_bin = (getattr(self.cfg, "shard_c_bin", None)
+                 or os.environ.get("CIN_SHARD_C_BIN"))
+        if c_bin:
             try:
                 out, nxt, logits_hash = self._run_task_c(task, inp)
-                if task["head"]:
-                    body["next_token"] = nxt
-                    body["logits_hash"] = logits_hash
-                    if os.environ.get("CIN_SHARD_CHEAT") == "1":
-                        body["next_token"] = nxt + 1  # test-only cheat
-                if out is not None:
-                    if os.environ.get("CIN_SHARD_CHEAT") == "1":
-                        out = bytes([out[0] ^ 1]) + out[1:]
-                    body["output_b64"] = _b64.b64encode(out).decode()
-                r = self._gw(self.cfg.gateway + "/shard/complete", body,
-                             timeout=120)
-                self.log(f"shard job {task['job_id']} step {task['step']} "
-                         f"block {task['block_idx']} layers[{a},{b}) "
-                         f"via C binary {time.time()-t0:.2f}s -> {r}")
-                return r
+                engine = "c"
             except Exception as e:
                 if os.environ.get("CIN_SHARD_C_STRICT") == "1":
                     raise
                 self.log(f"shard C binary failed ({e}); Python fallback")
-        if task["embed"]:
-            toks = _json.loads(inp.decode())
-            x = S.block_forward(self.sw, a, b, None, embed_tokens=toks)
-            out = S.iface_encode(x, task["bits"])
-        elif task["head"]:
-            x = S.iface_decode(inp, task["T"], task["bits"])
-            nxt, logits_b = S.block_forward(self.sw, a, b, x, head=True)
-            body["next_token"] = nxt
-            body["logits_hash"] = S.sha256_hex(logits_b)
-            if os.environ.get("CIN_SHARD_CHEAT") == "1":
-                body["next_token"] = nxt + 1  # test-only cheat
-            out = None
+                out = nxt = logits_hash = None
+        if engine == "python":
+            if task["embed"]:
+                toks = _json.loads(inp.decode())
+                x = S.block_forward(self.sw, a, b, None,
+                                    embed_tokens=toks)
+                out = S.iface_encode(x, task["bits"])
+            elif task["head"]:
+                x = S.iface_decode(inp, task["T"], task["bits"])
+                nxt, logits_b = S.block_forward(self.sw, a, b, x,
+                                                head=True)
+                logits_hash = S.sha256_hex(logits_b)
+                out = None
+            else:
+                x = S.iface_decode(inp, task["T"], task["bits"])
+                y = S.block_forward(self.sw, a, b, x)
+                out = S.iface_encode(y, task["bits"])
+        if os.environ.get("CIN_SHARD_CHEAT") == "1":
+            # test-only: 1-bit flip / wrong token, for audit checks
+            if out is not None:
+                out = bytes([out[0] ^ 1]) + out[1:]
+            if nxt is not None:
+                nxt = nxt + 1
+        if task["head"]:
+            out_bytes = (_struct.pack("<q", int(nxt))
+                         + bytes.fromhex(logits_hash))
         else:
-            x = S.iface_decode(inp, task["T"], task["bits"])
-            y = S.block_forward(self.sw, a, b, x)
-            out = S.iface_encode(y, task["bits"])
-        if out is not None:
-            if os.environ.get("CIN_SHARD_CHEAT") == "1":
-                out = bytes([out[0] ^ 1]) + out[1:]  # test-only 1-bit flip
-            body["output_b64"] = _b64.b64encode(out).decode()
+            out_bytes = out
+        result = {"owner": self.cfg.owner, "miner_id": self.mid,
+                  "layers": [a, b], "engine": engine,
+                  "elapsed_s": round(time.time() - t0, 3),
+                  "output_hash": S.block_hash(
+                      task.get("prev_hash", ""),
+                      int(task.get("block_idx", 0)), inp, out_bytes)}
+        if task["head"]:
+            result["next_token"] = int(nxt)
+            result["logits_hash"] = logits_hash
+        else:
+            result["output_b64"] = _b64.b64encode(out).decode()
+        return result
+
+    def run_task(self, task):
+        import base64 as _b64, hashlib as _hl
+        a, b = task["layers"]
+        inp = _b64.b64decode(task["input_b64"])
+        ok, reason = verify_hop(task, inp)
+        if not ok:
+            # altered/swapped input: refuse, gateway redispatches
+            self.log(f"shard hop reject {task['job_id']} step "
+                     f"{task['step']} block {task['block_idx']}: "
+                     f"{reason}")
+            if task.get("kind") == "shard":
+                return self._gw(
+                    self.cfg.gateway + "/shard/reject",
+                    {"miner_id": self.mid, "job_id": task["job_id"],
+                     "step": task["step"],
+                     "block_idx": task["block_idx"],
+                     "reason": reason,
+                     "got_input_hash": _hl.sha256(inp).hexdigest()},
+                    timeout=60)
+            return {"accepted": False, "error": reason}
+        t0 = time.time()
+        res = self.compute_block(task, inp)
+        body = {"miner_id": self.mid, "job_id": task["job_id"],
+                "step": task["step"], "block_idx": task["block_idx"],
+                "audit": task.get("kind") in ("shard_audit",
+                                              "shard_retro_audit"),
+                "input_hash": _hl.sha256(inp).hexdigest(),
+                "output_hash": res.get("output_hash")}
+        for k in ("output_b64", "next_token", "logits_hash"):
+            if k in res:
+                body[k] = res[k]
         r = self._gw(self.cfg.gateway + "/shard/complete", body,
                      timeout=120)
         self.log(f"shard job {task['job_id']} step {task['step']} "
                  f"block {task['block_idx']} layers[{a},{b}) "
-                 f"{time.time()-t0:.2f}s -> {r}")
+                 f"via {res['engine']} {time.time()-t0:.2f}s -> {r}")
         return r
+
+    # -- direct serve (decentralized client calls this miner) --
+    def shard_info(self):
+        return {"owner": self.cfg.owner, "miner_id": self.mid,
+                "ranges": [list(r) for r in self.ranges],
+                "embed": self.embed, "head": self.head,
+                "model": self.S.MODEL_NAME,
+                "model_id": self.S.MODEL_ID,
+                "model_version": self.S.MODEL_VERSION,
+                "spec_hash": self.sw.man.get("spec_hash"),
+                "engine": "c" if (getattr(self.cfg, "shard_c_bin", None)
+                                  or os.environ.get("CIN_SHARD_C_BIN"))
+                          else "python",
+                "endpoint": getattr(self.cfg, "shard_endpoint", None),
+                "bond_contract_id": self.cfg.shard_bond_contract}
+
+    def serve(self):
+        """HTTP direct-serve mode: GET /shard/info, POST /shard/block.
+        If --gateway + --shard-endpoint are set, also announce to the
+        gateway directory every 20s (discovery only; execution and
+        settlement bypass the gateway). Serialize block compute with
+        a lock: one CPU block at a time per miner process."""
+        import base64 as _b64, hmac as _hmac, threading as _th
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        miner = self
+        compute_lock = _th.Lock()
+        token = getattr(self.cfg, "shard_serve_token", None)
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _json(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            def do_GET(self):
+                if self.path.rstrip("/") in ("/shard/info", "/health", ""):
+                    return self._json(200, miner.shard_info())
+                return self._json(404, {"error": "not found"})
+            def do_POST(self):
+                if self.path.rstrip("/") != "/shard/block":
+                    return self._json(404, {"error": "not found"})
+                if token and not _hmac.compare_digest(
+                        self.headers.get("X-Shard-Token", ""), token):
+                    return self._json(401, {"error": "bad X-Shard-Token"})
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    if n > 16 * 1024 * 1024:
+                        return self._json(413, {"error": "body too large"})
+                    task = json.loads(self.rfile.read(n) or b"{}")
+                    a, b = [int(v) for v in task["layers"]]
+                    if (a, b) not in miner.ranges:
+                        return self._json(400, {
+                            "error": f"miner does not hold layers "
+                                     f"[{a},{b}); holds {miner.ranges}"})
+                    if bool(task.get("embed")) != (a == 0):
+                        return self._json(400, {
+                            "error": "embed must be true iff layers start at 0"})
+                    if bool(task.get("head")) != (b == miner.S.LAYERS):
+                        return self._json(400, {
+                            "error": "head must be true iff layers end at 24"})
+                    if int(task.get("bits", 32)) not in (32, 12, 8):
+                        return self._json(400, {"error": "bits 32/12/8"})
+                    task = {**task, "layers": [a, b],
+                            "embed": a == 0, "head": b == miner.S.LAYERS,
+                            "bits": int(task.get("bits", 32)),
+                            "T": int(task["T"])}
+                    inp = _b64.b64decode(task["input_b64"])
+                    if task.get("input_hash") and \
+                            miner.S.sha256_hex(inp) != task["input_hash"]:
+                        return self._json(400, {"error": "input_hash mismatch"})
+                    with compute_lock:
+                        res = miner.compute_block(task, inp)
+                    res.update({"job_id": task.get("job_id"),
+                                "step": task.get("step"),
+                                "block_idx": task.get("block_idx")})
+                    miner.log(
+                        f"direct block job {task.get('job_id')} step "
+                        f"{task.get('step')} layers[{a},{b}) via "
+                        f"{res['engine']} {res['elapsed_s']}s")
+                    return self._json(200, res)
+                except Exception as e:
+                    return self._json(400, {"error": str(e)[:300]})
+
+        host = getattr(self.cfg, "shard_host", "127.0.0.1")
+        port = int(self.cfg.shard_serve)
+        server = ThreadingHTTPServer((host, port), H)
+        server.daemon_threads = True
+        self._server = server
+        if self.cfg.gateway and getattr(self.cfg, "shard_endpoint", None):
+            def _announce():
+                while not self.stop:
+                    try:
+                        self._register()
+                    except Exception as e:
+                        self.log(f"directory announce failed ({e})")
+                    for _ in range(20):
+                        if self.stop: return
+                        time.sleep(1)
+            _th.Thread(target=_announce, daemon=True).start()
+        self.log(f"shard direct-serve on http://{host}:{port} "
+                 f"ranges={self.ranges} owner={self.cfg.owner} "
+                 f"engine={self.shard_info()['engine']}")
+        try:
+            server.serve_forever(poll_interval=0.5)
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     def run(self):
         while not self.stop:
@@ -670,6 +893,8 @@ def main(argv=None):
         client = ShardMinerClient(cfg)
         signal.signal(signal.SIGINT, client.request_stop)
         signal.signal(signal.SIGTERM, client.request_stop)
+        if cfg.shard_serve:
+            return client.serve()
         return client.run()
     health_check(cfg)
     client = MinerClient(cfg)

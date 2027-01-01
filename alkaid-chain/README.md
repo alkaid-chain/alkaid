@@ -5,10 +5,10 @@
 （W=C_ref/1e18×V×Q×L，工作量也以 ACU 计）。ACU 既是计量单位
 也是币，但代码中 `AcuWorkload`（工作量）与 `AcuBalance`（余额）
 是不可混用的不同类型。1 ACU = 1e18 参考 FLOPs（7B 模型 1M token
-= 0.014 ACU，成本约 ¥0.47，即 1 ACU 成本约 ¥34）。初期价值锚
-NodeLoc 社区能量：**1 ACU = 10 NodeLoc 能量**，官网可申请兑换，
-由 HEXUXIU 个人钱包转能量托底（限额待定，真实转账暂人工处理）；
-测试网 ACU 因此有价值。TTB 只是市场买家之一，别人也可以买。
+= 0.014 ACU，成本约 ¥0.47，即 1 ACU 成本约 ¥34）。ACU 独立
+计价：**没有官方参考价、没有价格锚、不承诺兑换**，价格只由
+卖单市场（PlaceSellOrder/FillSellOrder）与成交历史产生，
+计价单位由买卖双方链下约定。买入流程见 ../BUY-ACU.md。
 全开源。
 设计借鉴 FLOP / Engy SN53 / Chutes SN64 / AI Horde（见 TESTNET.md），
 结算核心是 F/* 已证明的 InferenceCore（提取 Rust 原样调用，不重写）。
@@ -43,9 +43,12 @@ cargo run --release -- node \
 | alkaid_produceBlock | — | 本节点出块（须轮到本验证者） |
 | alkaid_faucet | — | 已禁用（无免费 ACU，矿工推理赚、用户买） |
 | alkaid_stats | — | 高度/模型数/矿工数/总发行/最近结算 |
-| alkaid_orders | — | ACU 卖单列表与地板价（参考 1 ACU=10 能量） |
+| alkaid_orders | — | ACU 卖单订单簿（price_micro_per_acu，地板价） |
+| alkaid_trades | limit? | 成交价历史（最近成交价） |
 | alkaid_miners | — | 已注册矿工+质押 |
-| alkaid_evidence | — | 双签证据列表 |
+| alkaid_evidence | — | 双签证据列表（区块双签+投票双签） |
+| alkaid_finality | — | 已最终化高度/哈希、验证者数、quorum |
+| alkaid_checkpoint | height? | 最终性检查点证书（hex，可独立验签） |
 
 交易类型：Transfer / EscrowTask（用户托管 P_bid）/ RefundEscrow /
 SettleInference（VUC 结算：P_paid=P_bid×V×Q×L，F* 核心裁决，
@@ -69,12 +72,25 @@ signer 必须等于交易 actor。
 - 总量硬顶 21M ACU、守恒（发行=余额+质押+销毁）每块可查
 - 验证者轮换出块+块签名；分叉选择=最长链（sync_from 全量重放校验）
 - 双签检测：同验证者同高度异块记录证据，Slash 罚没入口
-- 持久化：append-only blocks.log，重启重放恢复
-- P2P：TCP gossip 区块/交易 + 高度同步（本机多进程已验）
+- BFT 最终性（src/bft.rs，2027-01-01）：prevote→>2/3 polka→precommit
+  →>2/3 最终性检查点（证书可独立验签）；诚实验证者 precommit 后锁定，
+  高轮次 polka 才解锁；投票双签记证据可罚没；sync_from 不得越过检查点
+  重组，本地链与检查点冲突时改采被认证链。4 验证者本机 TCP gossip
+  已验：1 沉默/1 双签仍最终化，>1/3 故障只停滞不错误最终化
+- 持久化：append-only blocks.log + votes.log，重启重放恢复（含最终性）
+- P2P：TCP gossip 区块/交易/投票 + 高度同步（本机多进程已验）
 
 未保证 / 未做：
-- **BFT 最终性未做**：轮换出块+最长链，验证者作恶可短暂分叉，
-  靠双签证据事后罚没；不是 Substrate GRANDPA 级最终性
+- **BFT 最终性是最小层**：验证者集合静态等权（无链上集合变更/质押
+  加权，轮换集合会重置最终性）、证书带逐个 ed25519 签名（无聚合签名）、
+  投票只针对链尖（最终性可滞后出块）、超时轮次靠调用方驱动。
+  生产（ct8，2027-01-01 起）为 4 验证者 quorum=3，但四个进程同机
+  （node0 公开 TCP，v2–v4 走 Unix socket mesh，因 ct8 只能绑预留
+  TCP 端口）：进程级容错（1 个进程掉线仍出块+最终化，fallback
+  proposer 按轮换距离错峰接替），**不是**独立机器/独立运营者的
+  拜占庭容错——同机同运营者下最终性主要是机制验证与证书可审计。
+  出块轮换是偏好非有效性规则：集合内任一验证者可出块（fallback），
+  安全靠 BFT quorum + 双签证据罚没
 - F* ChainRules.fst（发行/分配/罚没/守恒规格）已写**未机器验证**
   （环境无 fstar）；已证明的只有 InferenceCore.fst
 - RPC 无鉴权无限流：produceBlock 默认禁用、faucet 已关闭；其余 RPC 无鉴权无限流
@@ -90,6 +106,8 @@ signer 必须等于交易 actor。
 
 ## 测试
 
-`cargo test`：单元 20 + 集成 9 = 29（VUC 计量/未验证拒绝/
+`cargo test`：单元 37 + 集成 13 + BFT 9（VUC 计量/未验证拒绝/
 补贴上限/托管退款/容量不重复出售、重放、篡改、重启恢复、
-双签罚没、分叉选择、双节点同步+RPC+网关结算、水龙头已禁用、零区块奖励、来源区分）。
+双签罚没、分叉选择、双节点同步+RPC+网关结算、水龙头已禁用、零区块奖励、
+来源区分、BFT 四验证者最终化/沉默/双签/>1/3 故障/检查点抗重组/
+四节点 TCP gossip+重启恢复、验证者集合轮换重启+回滚、fallback proposer）。

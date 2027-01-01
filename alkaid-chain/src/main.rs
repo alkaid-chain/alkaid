@@ -6,10 +6,17 @@ use std::sync::{Arc, Mutex};
 
 /// Usage:
 ///   alkaid-chain demo
-///   alkaid-chain node --data DIR --seed LABEL --validators label1,label2
-///                     --p2p 127.0.0.1:9101 --rpc 127.0.0.1:9102 [--peer ADDR]
-///                     [--fund LABEL:AMOUNT ...]
-/// Dev keys are derived from labels (demo/testnet only, not for value).
+///   alkaid-chain node --data DIR (--seed LABEL | --seed-file PATH)
+///                     --validators entry1,entry2,...
+///                     --p2p 127.0.0.1:9101 --rpc 127.0.0.1:9102
+///                     [--peer ADDR ...] [--fund LABEL:AMOUNT ...]
+/// A validator entry is either a dev label (key = sha256(label)) or a
+/// 64-hex account id (public key) — use hex entries for real
+/// validators so no seed material appears in other nodes' configs.
+/// --seed-file reads this node's seed from a file (64-hex = raw
+/// 32-byte seed, anything else = dev label); keep it mode 600.
+/// --peer may repeat: blocks/votes are mesh-gossiped to every peer
+/// (full mesh among validators is what makes BFT finality live).
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
@@ -25,13 +32,45 @@ fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+fn args_all(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect()
+}
+
+/// 64-hex entry = raw account id; anything else = dev label.
+fn parse_validator(entry: &str) -> alkaid_chain::AccountId {
+    let e = entry.trim();
+    if e.len() == 64 {
+        if let Some(b) = alkaid_chain::crypto::from_hex(e) {
+            if let Ok(a) = <[u8; 32]>::try_from(b.as_slice()) { return a; }
+        }
+    }
+    Keypair::dev(e).account()
+}
+
+fn load_keypair(args: &[String]) -> Keypair {
+    if let Some(path) = arg(args, "--seed-file") {
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read seed file {path}: {e}"));
+        let s = content.trim();
+        if s.len() == 64 {
+            if let Some(b) = alkaid_chain::crypto::from_hex(s) {
+                if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
+                    return Keypair::from_seed(seed);
+                }
+            }
+        }
+        return Keypair::dev(s);
+    }
+    Keypair::dev(&arg(args, "--seed").unwrap_or_else(|| "validator-1".into()))
+}
+
 fn run_node(args: &[String]) {
     let data = PathBuf::from(arg(args, "--data").unwrap_or_else(|| "alkaid-data".into()));
-    let seed = arg(args, "--seed").unwrap_or_else(|| "validator-1".into());
-    let kp = Keypair::dev(&seed);
-    let validators: Vec<_> = arg(args, "--validators")
-        .unwrap_or_else(|| seed.clone())
-        .split(',').map(|l| Keypair::dev(l.trim()).account()).collect();
+    let kp = load_keypair(args);
+    let validators: Vec<_> = match arg(args, "--validators") {
+        Some(list) => list.split(',').map(parse_validator).collect(),
+        None => vec![kp.account()],
+    };
     let mut allocations = Vec::new();
     for w in args.windows(2) {
         if w[0] == "--fund" {
@@ -45,11 +84,12 @@ fn run_node(args: &[String]) {
     println!("摇光 Alkaid node account={} height={}",
         to_hex(&kp.account()), node.chain.state.height);
     let shared = Arc::new(Mutex::new(node));
-    if let Some(peer) = arg(args, "--peer") {
-        match sync_with_peer(&peer, &shared) {
+    let peers = args_all(args, "--peer");
+    for peer in &peers {
+        match sync_with_peer(peer, &shared) {
             Ok(()) => println!("synced with {peer}, height={}",
                 shared.lock().unwrap().chain.state.height),
-            Err(e) => eprintln!("peer sync failed: {e}"),
+            Err(e) => eprintln!("peer sync failed {peer}: {e}"),
         }
     }
     if let Some(rpc) = arg(args, "--rpc") {
@@ -58,39 +98,88 @@ fn run_node(args: &[String]) {
         println!("rpc listening");
     }
     if let Some(ms) = arg(args, "--block-ms") {
-        // FLOP-style 1s blocks: validator produces on interval when due.
-        // Produced blocks and BFT votes (prevote/precommit outbox) are
-        // gossiped to --peer when given; without a peer, peers pull via
-        // HELLO/GETBLOCKS sync as before.
+        // FLOP-style 1s blocks: validator produces on its rotation
+        // turn (or as staggered fallback if the proposer is offline).
+        // Blocks and BFT votes are mesh-gossiped to every --peer;
+        // replies (votes peers cast in response) are fed locally and
+        // forwarded, bounded rounds, so prevote->polka->precommit->
+        // quorum completes within one interval on a full mesh.
+        // A stale tip also triggers peer sync (rejoin catch-up) and
+        // a BFT round timeout (re-prevote in a higher round).
         let n = shared.clone();
-        let peer = arg(args, "--peer");
         let interval: u64 = ms.parse().unwrap_or(1000);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(interval));
-            let (block, votes) = {
-                let mut node = n.lock().unwrap();
-                let block = node.produce().ok(); // NotValidator when not our turn
-                (block, node.take_outbox_votes())
-            };
-            if let Some(peer) = &peer {
-                // Gossip block + votes; peers reply with votes they
-                // cast in response. Feed replies into our node and
-                // forward any votes that triggers (bounded rounds).
-                let mut pending = votes;
+        std::thread::spawn(move || {
+            let mut last_height = 0u64;
+            let mut height_since = std::time::Instant::now();
+            let mut last_sync = std::time::Instant::now();
+            loop {
+                // Fine tick so tip-age pacing lands on the interval
+                // regardless of tick phase across validators.
+                std::thread::sleep(std::time::Duration::from_millis(interval.min(100)));
+                let (block, mut pending, height, finalized) = {
+                    let mut node = n.lock().unwrap();
+                    // Pace to one block per interval across the set:
+                    // only produce once the tip is at least one
+                    // interval old (genesis height 0 exempt).
+                    let block = if node.chain.state.height == 0
+                        || node.tip_age() >= std::time::Duration::from_millis(interval) {
+                        node.produce().ok()
+                    } else { None };
+                    let pending = node.take_outbox_votes();
+                    (block, pending, node.chain.state.height,
+                     node.chain.finalized_height())
+                };
+                if height != last_height {
+                    last_height = height;
+                    height_since = std::time::Instant::now();
+                }
+                let stale_for = height_since.elapsed();
+                if stale_for > std::time::Duration::from_millis((interval * 5).max(3000))
+                    && last_sync.elapsed() > std::time::Duration::from_millis(2000)
+                    && !peers.is_empty() {
+                    last_sync = std::time::Instant::now();
+                    for peer in &peers { let _ = sync_with_peer(peer, &n); }
+                    let mut node = n.lock().unwrap();
+                    if node.chain.finalized_height() < node.chain.state.height {
+                        node.bft_timeout();
+                    }
+                    pending.extend(node.take_outbox_votes());
+                }
+                let _ = finalized;
+                if peers.is_empty() { continue; }
                 if let Some(sb) = &block {
-                    if let Ok(replies) = gossip_block(peer, sb) {
-                        pending.extend(replies);
+                    for peer in &peers {
+                        if let Ok(replies) = gossip_block(peer, sb) {
+                            pending.extend(replies);
+                        }
                     }
                 }
+                // Feed everything we received into our own node first
+                // (may trigger our precommit), then forward the whole
+                // deduplicated set to every peer; collect replies and
+                // repeat until nothing new (bounded).
+                let mut seen: std::collections::BTreeSet<(alkaid_chain::AccountId, u64, u64, u8, [u8; 32])>
+                    = std::collections::BTreeSet::new();
                 for _ in 0..8 {
-                    if pending.is_empty() { break; }
-                    let mut replies = Vec::new();
-                    for sv in &pending {
-                        if let Ok(r) = gossip_vote(peer, sv) { replies.extend(r); }
+                    let mut batch = Vec::new();
+                    for sv in pending.drain(..) {
+                        let k = (sv.vote.voter, sv.vote.height, sv.vote.round,
+                                 sv.vote.kind as u8, sv.vote.block_hash);
+                        if seen.insert(k) { batch.push(sv); }
                     }
-                    let mut node = n.lock().unwrap();
-                    for sv in replies { let _ = node.add_vote(sv); }
-                    pending = node.take_outbox_votes();
+                    {
+                        let mut node = n.lock().unwrap();
+                        for sv in &batch { let _ = node.add_vote(sv.clone()); }
+                        pending.extend(node.take_outbox_votes());
+                    }
+                    if batch.is_empty() && pending.is_empty() { break; }
+                    for sv in &batch {
+                        for peer in &peers {
+                            if let Ok(replies) = gossip_vote(peer, sv) {
+                                pending.extend(replies);
+                            }
+                        }
+                    }
                 }
             }
         });

@@ -1,5 +1,6 @@
 //! alkaid-wallet CLI: keygen / balance / nonce / transfer /
-//! register-miner / escrow / settle. Signs txs locally, submits via
+//! register-miner / escrow / settle / orders / trades / sell-order /
+//! cancel-order. Signs txs locally, submits via
 //! JSON-RPC `alkaid_submitTx`, waits for the signer's nonce to advance
 //! (block inclusion proof) before reporting success.
 //!
@@ -198,6 +199,11 @@ usage:
   alkaid-wallet escrow         [--rpc URL] --key FILE --task-id N --amount-micro N [--deadline-blocks N]
   alkaid-wallet lock-bond      [--rpc URL] --key FILE --contract-id N --beneficiary HEX --amount-micro N [--expiry-blocks N]
   alkaid-wallet release-bond   [--rpc URL] --key FILE --contract-id N
+  alkaid-wallet orders         [--rpc URL]   (sell-order book, price_micro_per_acu)
+  alkaid-wallet trades         [--rpc URL]   (filled-trade price history)
+  alkaid-wallet sell-order     [--rpc URL] --key FILE --order-id N --amount-micro N
+                               --price-micro-per-acu N  (quote unit agreed off-chain)
+  alkaid-wallet cancel-order   [--rpc URL] --key FILE --order-id N
   alkaid-wallet settle         [--rpc URL] --key FILE --task-id N --miner HEX
                                --model-id N --model-version N
                                --in-tokens N --out-tokens N --payment-micro N [--rep N]
@@ -296,6 +302,54 @@ pub fn run(args: &[String]) -> i32 {
                 submit_and_wait(&rpc, &kp, Tx::ReleaseBond {
                     contract_id: req_u64(rest, "--contract-id")?,
                     caller: kp.account() })?;
+                Ok(())
+            }
+            "orders" => {
+                let r = rpc_http(&rpc, "alkaid_orders", json!({}))?;
+                println!("floor_price_micro_per_acu: {}", r["floor_price_micro_per_acu"]);
+                if let Some(orders) = r["orders"].as_array() {
+                    if orders.is_empty() { println!("(no open sell orders)"); }
+                    for o in orders {
+                        println!("order {} seller {} amount {} micro-ACU price {} micro-quote/ACU total {} micro-quote",
+                            o["order_id"], o["seller"].as_str().unwrap_or(""),
+                            o["amount_micro"], o["price_micro_per_acu"],
+                            o["total_quote_micro"]);
+                    }
+                }
+                println!("quote unit is agreed off-chain with the seller; no official anchor. Pay off-chain, validator fills after confirmation.");
+                Ok(())
+            }
+            "trades" => {
+                let r = rpc_http(&rpc, "alkaid_trades", json!({ "limit": 50 }))?;
+                println!("last_price_micro_per_acu: {}", r["last_price_micro_per_acu"]);
+                if let Some(trades) = r["trades"].as_array() {
+                    if trades.is_empty() { println!("(no filled trades yet)"); }
+                    for t in trades {
+                        println!("height {} order {} amount {} micro-ACU price {} micro-quote/ACU",
+                            t["height"], t["order_id"], t["amount_micro"],
+                            t["price_micro_per_acu"]);
+                    }
+                }
+                Ok(())
+            }
+            "sell-order" => {
+                let kp = load_key(rest)?;
+                submit_and_wait(&rpc, &kp, Tx::PlaceSellOrder {
+                    order_id: req_u64(rest, "--order-id")?,
+                    seller: kp.account(),
+                    amount: AcuBalance::from_micro(req_i64(rest, "--amount-micro")?),
+                    price_micro: req_i64(rest, "--price-micro-per-acu")?,
+                })?;
+                println!("sell order placed (only redeemable-source ACU can be listed)");
+                Ok(())
+            }
+            "cancel-order" => {
+                let kp = load_key(rest)?;
+                submit_and_wait(&rpc, &kp, Tx::CancelSellOrder {
+                    order_id: req_u64(rest, "--order-id")?,
+                    seller: kp.account(),
+                })?;
+                println!("sell order cancelled, escrow refunded");
                 Ok(())
             }
             "settle" => {

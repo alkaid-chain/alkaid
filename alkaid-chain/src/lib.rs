@@ -110,12 +110,12 @@ impl AcuWorkload {
     }
 }
 
-/// Deprecated: ACU has no energy anchor; price comes from trades.
-/// Redemption is personally backed by HEXUXIU (energy transferred from
-/// his wallet; per-user/total limits TBD), so testnet ACU has value.
-/// TTB is only one possible market buyer; others may buy ACU too.
-/// `(NodeLoc energy numerator, ACU denominator)`.
-pub const NODELOC_ENERGY_PER_ACU: Option<(i64, i64)> = None;
+/// ACU has no official price anchor and no guaranteed redemption:
+/// price comes only from trades (sell orders / fills). The quote
+/// unit of a sell order is agreed off-chain between buyer and
+/// seller; the chain only escrows ACU and records the price.
+/// Max filled-trade records kept in state for price history.
+pub const MAX_TRADE_HISTORY: usize = 1000;
 
 /// Hard cap on total issuance (micro-units). F* core cap is 2^62 per
 /// balance; chain-wide cap is far below that.
@@ -194,9 +194,11 @@ pub enum Tx {
     /// 使其订单付款能让矿工赚到可兑 ACU。创世/水龙头/系统发放默认
     /// 不可赎回，未标记的免费 ACU 永远不可赎回。
     MarkRedeemable { who: AccountId, amount: AcuBalance },
-    /// 卖单：卖家把可赎回 ACU 托管挂单（price_energy_milli 为历史字段名，计价单位由交易双方约定，x1000）。
-    /// 买家链下付款（通道未定），人工确认后验证者 Fill 放行 ACU。
-    PlaceSellOrder { order_id: u64, seller: AccountId, amount: AcuBalance, price_energy_milli: i64 },
+    /// 卖单：卖家把可赎回 ACU 托管挂单。price_micro = 每 ACU 的
+    /// 计价单位 x1e6（micro 计价单位/ACU）；计价单位由交易双方链下
+    /// 约定（法币/USDT/其他），链上不锚定任何单位、无官方参考价。
+    /// 买家链下付款，人工确认后验证者 Fill 放行 ACU。
+    PlaceSellOrder { order_id: u64, seller: AccountId, amount: AcuBalance, price_micro: i64 },
     CancelSellOrder { order_id: u64, seller: AccountId },
     /// 系统 tx（验证者签）：链下付款已人工确认，托管 ACU 放给买家。
     FillSellOrder { order_id: u64, buyer: AccountId },
@@ -323,8 +325,12 @@ pub struct State {
     pub period_budget: AcuBalance,
     pub issued_in_period: AcuBalance,
     /// Compute Credit 注册表：credit_id -> (issuer, miner, capacity, expiry, collateral)
-    /// 卖单：order_id -> (seller, amount, redeemable part, price_energy_milli)
+    /// 卖单：order_id -> (seller, amount, redeemable part, price_micro)
     pub sell_orders: BTreeMap<u64, (AccountId, AcuBalance, AcuBalance, i64)>,
+    /// 成交历史（FillSellOrder 时记录，保留最近 MAX_TRADE_HISTORY 笔）：
+    /// (order_id, seller, buyer, amount, price_micro, height)。
+    /// 只记价格事实，不构成官方价格或兑换承诺。
+    pub trade_history: Vec<(u64, AccountId, AccountId, AcuBalance, i64, u64)>,
     pub compute_credits: BTreeMap<u64, (AccountId, AccountId, AccountId, AcuWorkload, u64, AcuBalance, AcuBalance)>, // issuer,miner,holder,cap,expiry,collateral,coll_red (C3)
 }
 
@@ -679,11 +685,11 @@ impl State {
                 self.miners.insert(*who, *gpu_tier);
                 Ok(())
             }
-            Tx::PlaceSellOrder { order_id, seller, amount, price_energy_milli } => {
-                if *price_energy_milli <= 0 { return Err(TxError::InvalidAmount); }
+            Tx::PlaceSellOrder { order_id, seller, amount, price_micro } => {
+                if *price_micro <= 0 || *amount <= 0 { return Err(TxError::InvalidAmount); }
                 if self.sell_orders.contains_key(order_id) { return Err(TxError::EscrowExists); }
                 self.debit_redeemable(seller, *amount)?;
-                self.sell_orders.insert(*order_id, (*seller, *amount, *amount, *price_energy_milli));
+                self.sell_orders.insert(*order_id, (*seller, *amount, *amount, *price_micro));
                 Ok(())
             }
             Tx::CancelSellOrder { order_id, seller } => {
@@ -698,9 +704,15 @@ impl State {
                 }
             }
             Tx::FillSellOrder { order_id, buyer } => {
-                let (_seller, amt, red, _price) =
+                let (seller, amt, red, price_micro) =
                     self.sell_orders.remove(order_id).ok_or(TxError::NoEscrow)?;
                 self.credit_mixed(*buyer, amt, red);
+                self.trade_history.push(
+                    (*order_id, seller, *buyer, amt, price_micro, self.height));
+                if self.trade_history.len() > MAX_TRADE_HISTORY {
+                    let excess = self.trade_history.len() - MAX_TRADE_HISTORY;
+                    self.trade_history.drain(..excess);
+                }
                 Ok(())
             }
             Tx::IssueReward { to, amount } => {
@@ -913,7 +925,14 @@ impl Chain {
 
     pub fn produce_signed_block(&mut self, kp: &crypto::Keypair, txs: Vec<SignedTx>) -> Result<SignedBlock, TxError> {
         let height = self.state.height + 1;
-        if kp.account() != self.expected_validator(height) { return Err(TxError::NotValidator); }
+        // Rotation (`expected_validator`) is the production preference,
+        // not a validity rule: any set member may produce, so one
+        // offline validator cannot stall the chain at its turn
+        // (fallback timing/stagger is enforced by Node::produce).
+        // Safety rests on BFT quorum finality + double-sign evidence,
+        // not on who proposed. Historical single-validator blocks
+        // remain valid under any superset containing that validator.
+        if !self.validators.contains(&kp.account()) { return Err(TxError::NotValidator); }
         let block = Block { height, parent_hash: self.last_hash, validator: kp.account(), txs };
         let sb = SignedBlock::sign(kp, block);
         self.accept_block(sb.clone())?;
@@ -939,7 +958,9 @@ impl Chain {
             }
         }
         if !sb.verify() { return Err(TxError::BadSignature); }
-        if b.validator != self.expected_validator(b.height) { return Err(TxError::NotValidator); }
+        // Fallback proposer: any validator-set member (see
+        // produce_signed_block); non-members never produce.
+        if !self.validators.contains(&b.validator) { return Err(TxError::NotValidator); }
         if b.height <= self.state.height {
             if let Some(existing) = self.blocks.iter().find(|x| x.block.height == b.height) {
                 if existing.block.validator == b.validator && existing.block.hash() != b.hash() {
@@ -1226,19 +1247,24 @@ mod tests {
         let mut c = chain_with_model();
         // non-redeemable cannot be listed
         assert!(c.produce_block(vec![Tx::PlaceSellOrder { order_id: 1, seller: acct(1),
-            amount: AcuBalance::from_micro(100), price_energy_milli: 10_000 }]).is_err());
+            amount: AcuBalance::from_micro(100), price_micro: 10_000_000 }]).is_err());
         c.produce_block(vec![Tx::MarkRedeemable { who: acct(1), amount: AcuBalance::from_micro(5000) }]).unwrap();
         c.produce_block(vec![Tx::PlaceSellOrder { order_id: 1, seller: acct(1),
-            amount: AcuBalance::from_micro(2000), price_energy_milli: 10_000 }]).unwrap();
+            amount: AcuBalance::from_micro(2000), price_micro: 10_000_000 }]).unwrap();
         assert_eq!(c.state.redeemable_balance(&acct(1)), 3000);
         c.produce_block(vec![Tx::FillSellOrder { order_id: 1, buyer: acct(3) }]).unwrap();
         assert_eq!(c.state.balance(&acct(3)), 2000);
         assert_eq!(c.state.redeemable_balance(&acct(3)), 2000);
         // cancel refunds with provenance
         c.produce_block(vec![Tx::PlaceSellOrder { order_id: 2, seller: acct(1),
-            amount: AcuBalance::from_micro(1000), price_energy_milli: 9_000 }]).unwrap();
+            amount: AcuBalance::from_micro(1000), price_micro: 9_000_000 }]).unwrap();
         c.produce_block(vec![Tx::CancelSellOrder { order_id: 2, seller: acct(1) }]).unwrap();
         assert_eq!(c.state.redeemable_balance(&acct(1)), 3000);
+        // filled trade recorded for price history; cancelled one is not
+        assert_eq!(c.state.trade_history.len(), 1);
+        let (oid, seller, buyer, amt, price, _h) = c.state.trade_history[0];
+        assert_eq!((oid, seller, buyer, amt.micro(), price),
+                   (1, acct(1), acct(3), 2000, 10_000_000));
         assert!(c.state.check_conservation());
     }
 
