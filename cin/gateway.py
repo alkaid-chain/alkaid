@@ -759,6 +759,7 @@ class H(BaseHTTPRequestHandler):
                     declared=d.get("profile"),
                     jacobi=bool(d.get("jacobi", False)),
                     comp=bool(d.get("comp", False)),
+                    batch=bool(d.get("batch", False)),
                     bond_micro=int(d.get("bond_micro", 0) or 0))
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
@@ -770,6 +771,10 @@ class H(BaseHTTPRequestHandler):
                                        self.headers.get("X-Miner-Token", ""))
             if err: return self._json(401, {"error": err})
             try:
+                if d.get("items") is not None:
+                    r = shard_book.complete_batch(
+                        d["miner_id"], d["items"])
+                    return self._json(200, r)
                 r = shard_book.complete(
                     d["miner_id"], d["job_id"], int(d["step"]),
                     int(d["block_idx"]), d.get("output_b64"),
@@ -816,7 +821,8 @@ class H(BaseHTTPRequestHandler):
                         audit_all=bool(d.get("audit_all", False)),
                         seed=None,
                         slo_ms=d.get("slo_ms"),
-                        jacobi_window=d.get("jacobi_window"))
+                        jacobi_window=d.get("jacobi_window"),
+                        batch=bool(d.get("batch", False)))
                 else:
                     job = shard_book.submit(
                         [int(t) for t in tokens],
@@ -826,7 +832,8 @@ class H(BaseHTTPRequestHandler):
                         audit_rate=_server_audit_params(d),
                         audit_all=bool(d.get("audit_all", False)),
                         seed=None,
-                        jacobi_window=d.get("jacobi_window"))
+                        jacobi_window=d.get("jacobi_window"),
+                        batch=bool(d.get("batch", False)))
             except (ValueError, KeyError) as e:
                 return self._json(400, {"error": str(e)})
             if d.get("wait", True):

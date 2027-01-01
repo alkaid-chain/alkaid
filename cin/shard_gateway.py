@@ -74,7 +74,7 @@ LAYER_BYTES_EST = S.H * (S.NQ * S.HD + 2 * S.NKV * S.HD
 class ShardMiner:
     def __init__(self, mid, owner, ranges, embed, head,
                  bond_contract_id=None, endpoint=None, profile=None,
-                 bond_micro=0, jacobi=False, comp=False):
+                 bond_micro=0, jacobi=False, comp=False, batch=False):
         # jacobi: miner returns next_tokens for Jacobi head tasks
         # (impl-2).  Only the head block needs it; Jacobi jobs fail
         # closed at submit if no capable head miner is online.
@@ -83,6 +83,11 @@ class ShardMiner:
         # gateway only compresses when CIN_SHARD_COMP=1 too
         # (grey switch, default off; hashes stay canonical).
         self.comp = bool(comp)
+        # batch: miner accepts shard_batch microbatch tasks
+        # (segmented attention; per-job outputs bit-identical to
+        # solo runs). Batch-lane jobs only pool onto batch miners;
+        # everyone else keeps the serial protocol byte-identical.
+        self.batch = bool(batch)
         self.id, self.owner = mid, owner
         self.profile = profile  # PS.MinerProfile or None
         self.ranges = [tuple(r) for r in ranges]
@@ -107,14 +112,25 @@ class ShardMiner:
         return (now or time.time()) - self.last_seen < 60
 
     def covers(self, a, b, embed, head):
-        return ((a, b) in self.ranges
+        # Any sub-block of the registered ranges is claimable: a
+        # 0:24 miner can take 0:8, and 0:8+8:16 can take 0:16.
+        # Exact-match-only stranded whole-model miners (external
+        # miner report 2027-01-01).
+        cur = a
+        for x, y in sorted(self.ranges):
+            if x <= cur < y:
+                cur = y
+                if cur >= b:
+                    break
+        return (cur >= b
                 and (not embed or self.embed)
                 and (not head or self.head))
 
 
 class ShardJob:
     def __init__(self, tokens, n_new, blocks, bits, audit_rate,
-                 audit_all=False, seed=None, jacobi_window=0):
+                 audit_all=False, seed=None, jacobi_window=0,
+                 batch_lane=False):
         self.id = uuid.uuid4().hex[:12]
         self.tokens = list(tokens)
         self.prompt_len = len(tokens)
@@ -160,6 +176,11 @@ class ShardJob:
             self.guess = J._initial_guess(
                 self.tokens, min(self.jacobi_window, n_new),
                 self.jacobi_pool, "pool")
+        # Microbatch lane (opt-in per job): blocks may wait in a
+        # per-miner pool and merge with other batch-lane jobs into
+        # one segmented task. Latency lane (default) never pools.
+        self.batch_lane = bool(batch_lane)
+        self.batched_blocks = 0
         self.block_rejects = 0     # rejects for current block
         self.hedge = None          # live hedge/backup copy info
         self.hedge_events = []     # dispatched copies + outcomes
@@ -191,6 +212,15 @@ class ShardBook:
         self.evictions = []
         self.tokenizer = tokenizer
         self._tok_path = os.environ.get("CIN_SHARD_TOKENIZER")
+        # Microbatch pool: key (miner_id, a, b, embed, head, bits)
+        # -> [{job, queued_at}]. Flush at MAX_ROWS total rows or
+        # oldest entry older than WAIT_MS (checked on dispatch /
+        # poll / sweep). CIN_SHARD_BATCH=0 disables pooling.
+        self._batch_pool = {}
+        self.batch_max_rows = int(os.environ.get(
+            "CIN_SHARD_BATCH_MAX_ROWS", "128"))
+        self.batch_wait_s = float(os.environ.get(
+            "CIN_SHARD_BATCH_WAIT_MS", "50")) / 1000.0
 
     # -- reference (audit recompute) --
     def reference(self):
@@ -208,7 +238,7 @@ class ShardBook:
     # -- miner registry --
     def register(self, mid, owner, ranges, embed, head,
                  bond_contract_id=None, endpoint=None, declared=None,
-                 bond_micro=0, jacobi=False, comp=False):
+                 bond_micro=0, jacobi=False, comp=False, batch=False):
         with self.lock:
             m = self.miners.get(mid)
             if m is not None and m.owner != owner:
@@ -224,7 +254,7 @@ class ShardBook:
                            bond_contract_id,
                            endpoint.rstrip("/") if endpoint else None,
                            profile=prof, bond_micro=bond_micro,
-                           jacobi=jacobi, comp=comp)
+                           jacobi=jacobi, comp=comp, batch=batch)
             if mid in self.miners:   # keep queue/stats across re-register
                 old = self.miners[mid]
                 m.queue, m.done, m.cheats = old.queue, old.done, old.cheats
@@ -288,17 +318,18 @@ class ShardBook:
             m = self.miners.get(mid)
             if m is None:
                 raise KeyError(mid)
+            self._flush_batch(mid=mid)  # wait-expired pools first
             if m.queue:
                 # delivery before audit: optimistic pipeline tasks
                 # jump ahead of parallel audit recomputes
                 for i, t in enumerate(m.queue):
-                    if t.get("kind") == "shard":
+                    if t.get("kind") in ("shard", "shard_batch"):
                         return m.queue.pop(i)
                 return m.queue.pop(0)
             return None
 
     def _pick(self, a, b, embed, head, exclude=(), prefer_distinct=(),
-              require_jacobi=False):
+              require_jacobi=False, prefer_batch=False):
         now = time.time()
         cands = [m for m in self.miners.values()
                  if m.online(now) and m.covers(a, b, embed, head)
@@ -310,6 +341,12 @@ class ShardBook:
             return None
         fresh = [m for m in cands if m.id not in prefer_distinct]
         pool = fresh or cands
+        if prefer_batch:
+            # soft preference: batch-lane jobs pool only on
+            # batch-capable miners, but never fail closed on it
+            bp = [m for m in pool if getattr(m, "batch", False)]
+            if bp:
+                pool = bp
         # profile-aware: predicted block time (compute+RTT+bw+
         # stability+queue) when a profile exists; queue-only
         # fallback keeps legacy behaviour for unprofiled miners
@@ -337,7 +374,7 @@ class ShardBook:
 
     def submit_auto(self, tokens, n_new, bits=32, audit_rate=None,
                     audit_all=False, seed=None, slo_ms=None,
-                    jacobi_window=None):
+                    jacobi_window=None, batch=False):
         """Parallax two-stage: stage 1 DP chooses blocks from
         covered ranges, stage 2 assigns distinct miners by
         predicted latency. Falls back to equal-split submit only
@@ -353,14 +390,14 @@ class ShardBook:
                           audit_rate=audit_rate,
                           audit_all=audit_all, seed=seed,
                           assigned_hint=plan["miners"],
-                          jacobi_window=jacobi_window)
+                          jacobi_window=jacobi_window, batch=batch)
         job.plan = plan
         return job
 
     # -- job lifecycle --
     def submit(self, tokens, n_new, blocks, bits=32, audit_rate=None,
                audit_all=False, seed=None, assigned_hint=None,
-               jacobi_window=None):
+               jacobi_window=None, batch=False):
         # Jacobi switch: explicit param wins; else env default
         # (CIN_SHARD_JACOBI_WINDOW, 0 = serial protocol).
         if jacobi_window is None:
@@ -386,7 +423,8 @@ class ShardBook:
             raise ValueError("prompt+gen+jacobi_window > 64 tokens "
                              "(v1 body-size cap)")
         job = ShardJob(tokens, n_new, blocks, bits, audit_rate,
-                       audit_all, seed, jacobi_window=jacobi_window)
+                       audit_all, seed, jacobi_window=jacobi_window,
+                       batch_lane=bool(batch) and not jacobi_window)
         with self.lock:
             used = []
             for bi, (a, b) in enumerate(blocks):
@@ -407,7 +445,8 @@ class ShardBook:
                         prefer_distinct=used,
                         require_jacobi=bool(
                             jacobi_window
-                            and bi == len(blocks) - 1))
+                            and bi == len(blocks) - 1),
+                        prefer_batch=job.batch_lane)
                 if m is None:
                     raise ValueError(
                         f"no online shard miner covers layers [{a},{b})"
@@ -543,7 +582,6 @@ class ShardBook:
             # broke /stats shard section and /shard/job).
             return False
         inp = self._block_input(job)
-        miner.queue.append(self._block_task(job, miner))
         job.block_dispatched_at = time.time()
         job.hedge = None
         if earn:
@@ -553,6 +591,128 @@ class ShardBook:
         job.checkpoint.put(job.id, job.step, bi, inp,
                            job.assigned[bi],
                            len(self._dispatch_tokens(job)))
+        if job.batch_lane and getattr(miner, "batch", False) \
+                and os.environ.get("CIN_SHARD_BATCH", "1") != "0":
+            # microbatch lane: pool with other batch jobs headed
+            # to the same miner/block; flush on rows or wait
+            a, b = job.blocks[bi]
+            key = (miner.id, a, b, bi == 0,
+                   bi == len(job.blocks) - 1, job.bits)
+            pool = self._batch_pool.setdefault(key, [])
+            pool[:] = [e for e in pool if e["job"].id != job.id]
+            pool.append({"job": job, "queued_at": time.time()})
+            self._flush_batch(key=key)
+            return True
+        miner.queue.append(self._block_task(job, miner))
+        return True
+
+    def _flush_batch(self, key=None, mid=None, force=False):
+        """Merge pooled batch-lane blocks into one shard_batch
+        task per pool key. Flush when total rows reach
+        batch_max_rows, the oldest entry waited batch_wait_s, or
+        force. Stale entries (job advanced/finished/reassigned)
+        are dropped, never merged. Returns tasks queued."""
+        now = time.time()
+        keys = [key] if key else list(self._batch_pool)
+        queued = 0
+        for k in keys:
+            if mid is not None and k[0] != mid:
+                continue
+            pool = self._batch_pool.get(k) or []
+            live = []
+            for e in pool:
+                j = e["job"]
+                bi = j.block_idx
+                a, b = j.blocks[bi]
+                if j.status == "running" and j.batch_lane \
+                        and j.assigned.get(bi) == k[0] \
+                        and (a, b, bi == 0,
+                             bi == len(j.blocks) - 1,
+                             j.bits) == k[1:]:
+                    live.append(e)
+            if not live:
+                self._batch_pool.pop(k, None)
+                continue
+            rows = sum(len(self._dispatch_tokens(e["job"]))
+                       for e in live)
+            oldest = min(e["queued_at"] for e in live)
+            if not force and rows < self.batch_max_rows \
+                    and now - oldest < self.batch_wait_s:
+                self._batch_pool[k] = live
+                continue
+            miner = self.miners.get(k[0])
+            if miner is None:
+                self._batch_pool[k] = live
+                continue
+            self._batch_pool.pop(k, None)
+            # split so no task exceeds max rows (one job may
+            # itself exceed it; it then travels alone)
+            groups, cur, cur_rows = [], [], 0
+            for e in live:
+                r = len(self._dispatch_tokens(e["job"]))
+                if cur and cur_rows + r > self.batch_max_rows:
+                    groups.append(cur); cur, cur_rows = [], 0
+                cur.append(e); cur_rows += r
+            if cur:
+                groups.append(cur)
+            for grp in groups:
+                miner.queue.append(self._batch_task(k, grp))
+                queued += 1
+                for e in grp:
+                    e["job"].batched_blocks += 1
+        return queued
+
+    def _batch_task(self, key, grp):
+        """One segmented task carrying several jobs' same block.
+        Per-item chain fields commit to each job's own input, so
+        hop verification, records, audit and settlement stay
+        per-job exactly as in the serial protocol."""
+        mid, a, b, embed, head, bits = key
+        items, segments, payload = [], [], []
+        for e in grp:
+            job = e["job"]
+            bi = job.block_idx
+            inp = self._block_input(job)
+            T = len(self._dispatch_tokens(job))
+            items.append({
+                "job_id": job.id, "step": job.step,
+                "block_idx": bi, "T": T,
+                **self._chain_fields(job, bi, inp, job.prev_hash)})
+            segments.append(T)
+            payload.append(self._dispatch_tokens(job) if embed
+                           else inp)
+        if embed:
+            raw = json.dumps(
+                [t for toks in payload for t in toks]).encode()
+        else:
+            raw = b"".join(payload)
+        return {
+            "kind": "shard_batch", "layers": [a, b],
+            "embed": embed, "head": head, "bits": bits,
+            "T": sum(segments), "segments": segments,
+            "items": items, "jacobi_window": 0,
+            "input_b64": base64.b64encode(raw).decode(),
+            "input_comp": False, "output_comp": False,
+        }
+
+    def complete_batch(self, mid, items):
+        """Per-item completions from a shard_batch task; each
+        item goes through the ordinary complete() path (records,
+        audit, settlement unchanged)."""
+        out = []
+        for it in items or []:
+            try:
+                out.append(self.complete(
+                    mid, it["job_id"], int(it["step"]),
+                    int(it["block_idx"]), it.get("output_b64"),
+                    it.get("next_token"), it.get("logits_hash"),
+                    claimed_input_hash=it.get("input_hash"),
+                    claimed_output_hash=it.get("output_hash"),
+                    batched=True))
+            except KeyError as e:
+                out.append({"accepted": False, "error": str(e)})
+        return {"accepted": any(r.get("accepted") for r in out),
+                "items": out}
 
     def _dispatch_copy(self, job, reason):
         """Hedge/backup copy of the current block to another miner
@@ -662,7 +822,7 @@ class ShardBook:
     def complete(self, mid, job_id, step, block_idx, output_b64=None,
                  next_token=None, logits_hash=None, audit=False,
                  claimed_input_hash=None, claimed_output_hash=None,
-                 next_tokens=None, output_comp=False):
+                 next_tokens=None, output_comp=False, batched=False):
         with self.lock:
             job = self.jobs.get(job_id)
             m = self.miners.get(mid)
@@ -731,6 +891,7 @@ class ShardBook:
                    "tokens": self._dispatch_tokens(job),
                    "input_b64": base64.b64encode(inp).decode(),
                    "prev_hash": job.prev_hash,
+                   "batched": bool(batched),
                    "hedge_winner": bool(job.hedge and
                                         mid == job.hedge["miner"])}
             job.records.append(rec)
@@ -1123,6 +1284,7 @@ class ShardBook:
         auditor never returns is reassigned or deferred. Nothing
         waits forever on a silent miner."""
         now = now or time.time()
+        self._flush_batch()  # wait-expired microbatch pools
         self._sweep_god(now)
         for job in list(self.jobs.values()):
             if job.status == "running" \
@@ -1348,6 +1510,8 @@ class ShardBook:
             "jacobi_iterations": (len(job.jacobi_history)
                                   if job.jacobi_window else None),
             "jacobi_history": job.jacobi_history,
+            "batch_lane": job.batch_lane,
+            "batched_blocks": job.batched_blocks,
             "hedge_events": job.hedge_events,
             "hash_chain_head": job.chain_head,
             "elapsed_s": round((job.finished or time.time())

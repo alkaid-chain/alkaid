@@ -13,7 +13,7 @@ Usage: python3 -m cin.miner --gateway http://host:8790 --owner alice \
        --models Qwen/Qwen2.5-7B-Instruct --engine http://127.0.0.1:30000
    or: CIN_GATEWAY=... CIN_OWNER=alice CIN_MODELS=... python3 -m cin.miner
 See MINER-README.md."""
-import argparse, collections, json, os, random, shutil, signal, subprocess, sys, time
+import argparse, collections, json, os, random, secrets, shutil, signal, subprocess, sys, time
 import urllib.error, urllib.request, uuid
 from .fingerprint import fingerprint_text, fingerprint_logprobs, extract_logprobs
 
@@ -49,6 +49,30 @@ class CircuitBreaker:
             return True
         return False
 
+def ensure_miner_token(cfg, log=print):
+    """Gateway requires X-Miner-Token, TOFU-bound to the owner on
+    first register. Manual shard runs used to 401 with no hint where
+    a token comes from (external miner report 2027-01-01): generate
+    one and persist it (600) so restarts keep the same binding.
+    No token_file on cfg (tests/embedders) -> ephemeral only."""
+    if getattr(cfg, "token", None):
+        return cfg.token
+    path = getattr(cfg, "token_file", None)
+    if path and os.path.exists(path):
+        tok = open(path).read().strip()
+        if tok:
+            cfg.token = tok
+            return tok
+    cfg.token = secrets.token_hex(24)
+    if path:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(cfg.token + "\n")
+        log(f"miner token generated and saved to {path} "
+            f"(keep it: gateway binds it to your owner on first "
+            f"register; losing it locks this owner out)")
+    return cfg.token
+
 def detect_gpu():
     """(name, vram_gb) from nvidia-smi, or (None, None) if unavailable."""
     if not shutil.which("nvidia-smi"): return None, None
@@ -80,6 +104,7 @@ def load_config(argv=None, env=None):
     a.add_argument("--gpu"); a.add_argument("--vram", type=float)
     a.add_argument("--models", help="comma-separated model names")
     a.add_argument("--engine"); a.add_argument("--token")
+    a.add_argument("--token-file", help="persist auto-generated miner token here (default .alkaid-miner-token)")
     a.add_argument("--key-file", help="ed25519 seed hex file for owner signature")
     a.add_argument("--mock", action="store_true", default=None)
     a.add_argument("--once", action="store_true")
@@ -121,6 +146,8 @@ def load_config(argv=None, env=None):
         prefetch=int(pick(args.prefetch, "CIN_PREFETCH", "prefetch", 1)),
         token=pick(args.token, "CIN_TOKEN", "token"),
         key_file=pick(args.key_file, "CIN_KEY_FILE", "key_file"),
+        token_file=pick(args.token_file, "CIN_TOKEN_FILE", "token_file",
+                        ".alkaid-miner-token"),
         mock=bool(args.mock or env.get("CIN_MOCK") == "1" or file_cfg.get("mock")),
         once=args.once, poll_interval=args.poll_interval,
         shard=bool(args.shard or env.get("CIN_SHARD") == "1"
@@ -351,6 +378,7 @@ class MinerClient:
         return self.call(url, data, timeout=timeout)
 
     def _register(self):
+        ensure_miner_token(self.cfg, self.log)
         body = {"id": self.mid, "owner": self.cfg.owner, "gpu": self.cfg.gpu,
                 "vram_gb": self.cfg.vram, "models": self.cfg.models}
         # H4: sign registration with owner key when available.
@@ -584,10 +612,12 @@ class ShardMinerClient:
         return self.call(url, data, timeout=timeout)
 
     def _register(self):
+        ensure_miner_token(self.cfg, self.log)
         body = {"id": self.mid, "owner": self.cfg.owner,
                 "ranges": [list(r) for r in self.ranges],
                 "embed": self.embed, "head": self.head,
                 "jacobi": True, "comp": self.S.comp_available(),
+                "batch": True,
                 "bond_contract_id": self.cfg.shard_bond_contract,
                 # Direct endpoint announcement: the gateway is only a
                 # discovery directory here; decentralized clients call
@@ -748,9 +778,129 @@ class ShardMinerClient:
             result["output_b64"] = _b64.b64encode(out).decode()
         return result
 
+    def compute_batch(self, task):
+        """Microbatch task: several jobs' same block, segmented
+        attention. Each item is hop-verified against its own
+        hash chain before compute; invalid items are rejected
+        individually and the rest still compute (segment lengths
+        of the survivors only -- batch invariance makes the
+        result identical either way). Returns per-item completion
+        dicts for /shard/complete {items: [...]}. Python engine
+        only: the C engine has no segmented mode yet."""
+        import base64 as _b64, hashlib as _hl, json as _json, \
+            struct as _struct
+        S = self.S
+        a, b = task["layers"]
+        raw = _b64.b64decode(task["input_b64"])
+        items = task["items"]
+        if task["embed"]:
+            toks = _json.loads(raw.decode())
+            slices, off = [], 0
+            for it in items:
+                seg = toks[off:off + it["T"]]; off += it["T"]
+                slices.append((seg, _json.dumps(seg).encode()))
+        else:
+            row = S.iface_bytes_per_token(task["bits"])
+            slices, off = [], 0
+            for it in items:
+                n = it["T"] * row
+                slices.append((raw[off:off + n], raw[off:off + n]))
+                off += n
+        live = []
+        for it, (seg, inp) in zip(items, slices):
+            ok, reason = verify_hop(it, inp)
+            if ok:
+                live.append((it, seg, inp))
+            else:
+                self.log(f"shard batch hop reject {it['job_id']} "
+                         f"step {it['step']} block "
+                         f"{it['block_idx']}: {reason}")
+                self._gw(self.cfg.gateway + "/shard/reject",
+                         {"miner_id": self.mid,
+                          "job_id": it["job_id"],
+                          "step": it["step"],
+                          "block_idx": it["block_idx"],
+                          "reason": reason,
+                          "got_input_hash":
+                              _hl.sha256(inp).hexdigest()},
+                         timeout=60)
+        if not live:
+            return []
+        segments = [it["T"] for it, _, _ in live]
+        if task["embed"]:
+            cat = [t for _, seg, _ in live for t in seg]
+            if task["head"]:
+                nxts, logits_b = S.block_forward(
+                    self.sw, a, b, None, embed_tokens=cat,
+                    head=True, segments=segments)
+                y = None
+            else:
+                y = S.block_forward(self.sw, a, b, None,
+                                    embed_tokens=cat,
+                                    segments=segments)
+        else:
+            x = S.iface_decode(b"".join(seg for _, seg, _ in live),
+                               sum(segments), task["bits"])
+            if task["head"]:
+                nxts, logits_b = S.block_forward(
+                    self.sw, a, b, x, head=True, segments=segments)
+                y = None
+            else:
+                y = S.block_forward(self.sw, a, b, x,
+                                    segments=segments)
+        out = []
+        if task["head"]:
+            import numpy as _np
+            lg = _np.frombuffer(logits_b, dtype="<i8").reshape(
+                sum(segments), -1)
+            off = 0
+            for (it, _, inp), nxt in zip(live, nxts):
+                seg_logits = lg[off:off + it["T"]].tobytes()
+                off += it["T"]
+                lh = S.sha256_hex(seg_logits)
+                out_bytes = _struct.pack("<q", int(nxt)) + \
+                    bytes.fromhex(lh)
+                out.append({
+                    "job_id": it["job_id"], "step": it["step"],
+                    "block_idx": it["block_idx"],
+                    "next_token": int(nxt), "logits_hash": lh,
+                    "input_hash": _hl.sha256(inp).hexdigest(),
+                    "output_hash": S.block_hash(
+                        it.get("prev_hash", ""), it["block_idx"],
+                        inp, out_bytes)})
+        else:
+            enc = S.iface_encode(y, task["bits"])
+            row = S.iface_bytes_per_token(task["bits"])
+            off = 0
+            for it, _, inp in live:
+                n = it["T"] * row
+                seg_out = enc[off:off + n]; off += n
+                out.append({
+                    "job_id": it["job_id"], "step": it["step"],
+                    "block_idx": it["block_idx"],
+                    "output_b64": _b64.b64encode(seg_out).decode(),
+                    "input_hash": _hl.sha256(inp).hexdigest(),
+                    "output_hash": S.block_hash(
+                        it.get("prev_hash", ""), it["block_idx"],
+                        inp, seg_out)})
+        return out
+
     def run_task(self, task):
         import base64 as _b64, hashlib as _hl
         a, b = task["layers"]
+        if task.get("kind") == "shard_batch":
+            t0 = time.time()
+            items = self.compute_batch(task)
+            if not items:
+                return {"accepted": False,
+                        "error": "all batch items rejected"}
+            r = self._gw(self.cfg.gateway + "/shard/complete",
+                         {"miner_id": self.mid, "items": items},
+                         timeout=120)
+            self.log(f"shard batch layers[{a},{b}) "
+                     f"{len(items)} jobs T={task['T']} "
+                     f"{time.time()-t0:.2f}s -> {r}")
+            return r
         inp = _b64.b64decode(task["input_b64"])
         if task.get("input_comp"):
             try:
@@ -808,6 +958,7 @@ class ShardMinerClient:
                           else "python",
                 "endpoint": getattr(self.cfg, "shard_endpoint", None),
                 "jacobi": True, "comp": self.S.comp_available(),
+                "batch": True,
                 "bond_contract_id": self.cfg.shard_bond_contract}
 
     def serve(self):

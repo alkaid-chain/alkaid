@@ -381,16 +381,42 @@ class ShardWeights:
             return False
 
 
-def block_forward(sw, a, b, x, embed_tokens=None, head=False):
+def block_forward(sw, a, b, x, embed_tokens=None, head=False,
+                  segments=None):
     """Run layers [a,b). x: (T,H) int64 residual, or None with
     embed_tokens. Returns residual (T,H) int64, or (next_token,
-    logits_bytes) when head=True (greedy argmax of last position)."""
+    logits_bytes) when head=True (greedy argmax of last position).
+
+    segments (microbatch lane): list of per-sequence lengths
+    summing to T. Rows of different sequences never attend to
+    each other (block-diagonal causal mask) and RoPE positions
+    restart per segment, so each segment's output rows are
+    bit-identical to running that sequence alone -- the batch
+    invariance the audit recompute relies on. With segments and
+    head=True, returns (next_tokens list, logits_bytes) with one
+    greedy token per segment (argmax of its last row)."""
     if embed_tokens is not None:
         x = sw.embed_row(embed_tokens)
     T = x.shape[0]
-    if T > MAX_POS:
-        raise ValueError(f"T={T} exceeds RoPE table {MAX_POS}")
-    pos = np.arange(T)
+    if segments:
+        segments = [int(s) for s in segments]
+        if any(s <= 0 for s in segments) or sum(segments) != T:
+            raise ValueError("segments must be positive, sum to T")
+        if max(segments) > MAX_POS:
+            raise ValueError(
+                f"segment {max(segments)} exceeds RoPE {MAX_POS}")
+        pos = np.concatenate([np.arange(s) for s in segments])
+        seg_id = np.concatenate(
+            [np.full(s, i) for i, s in enumerate(segments)])
+        # allowed[i,j]: same segment and j <= i (causal in-segment)
+        allowed = (seg_id[:, None] == seg_id[None, :]) & \
+            (pos[None, :] <= pos[:, None])
+        mask = np.where(allowed, 0, -10 ** 9).astype(np.int64)
+    else:
+        if T > MAX_POS:
+            raise ValueError(f"T={T} exceeds RoPE table {MAX_POS}")
+        pos = np.arange(T)
+        mask = np.triu(np.full((T, T), -10 ** 9, dtype=np.int64), 1)
     for li in range(a, b):
         h = rmsnorm_int(x, sw.mat(f"L{li}.ln1"), sw.fw[f"L{li}.ln1"])
         q = rope_int(sw.lin(h, f"L{li}.q").reshape(T, NQ, HD), pos)
@@ -401,8 +427,7 @@ def block_forward(sw, a, b, x, embed_tokens=None, head=False):
             acc = exact_matmul(q[:, i], kk[:, i // GROUP])
             scores = rshift_round(acc, FA)
             scores = rshift_round(scores * 46341, 19)
-            scores = scores + np.triu(
-                np.full((T, T), -10 ** 9, dtype=np.int64), 1)
+            scores = scores + mask
             p = softmax_int(scores)
             att[:, i] = rshift_round(p @ v[:, i // GROUP], FA)
         x = x + sw.lin(att.reshape(T, NQ * HD), f"L{li}.o")
@@ -416,6 +441,10 @@ def block_forward(sw, a, b, x, embed_tokens=None, head=False):
     if head:
         xf = rmsnorm_int(x, sw.mat("fn"), sw.fw["fn"])
         logits = sw.lin(xf, "lm")
+        if segments:
+            ends = np.cumsum(segments) - 1
+            return [int(np.argmax(logits[e])) for e in ends], \
+                logits.astype("<i8").tobytes()
         return int(np.argmax(logits[-1])), logits.astype("<i8").tobytes()
     return x
 

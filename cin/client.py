@@ -129,7 +129,13 @@ class Peer:
         self.registered = registered
 
     def covers(self, a, b):
-        return (a, b) in self.ranges
+        cur = a
+        for x, y in sorted(self.ranges):
+            if x <= cur < y:
+                cur = y
+                if cur >= b:
+                    break
+        return cur >= b
 
     def public(self):
         return {"endpoint": self.endpoint, "owner": self.owner,

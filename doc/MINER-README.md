@@ -7,7 +7,7 @@
 开源仓：https://github.com/alkaid-chain/alkaid （链、网关、矿工客户端、
 分片 C 引擎都在里面；矿工包只是预打包的快照，源码以仓为准）。
 
-链浏览器式查询走公开 RPC：`https://generalintelligence.top/rpc.php`
+链浏览器式查询走公开 RPC：`http://rpc.generalintelligence.top:25748/`
 （JSON-RPC POST，方法 `alkaid_stats` / `alkaid_balance` / `alkaid_miners` /
 `alkaid_models` / `alkaid_orders`）。
 
@@ -103,7 +103,14 @@ python3 -m cin.miner --shard \
 ```
 
 - `--shard-layers a:b` 自选块大小，可逗号多段；含 0 层自动做
-  embedding，含 24 层自动做 lm_head。
+  embedding，含 24 层自动做 lm_head。注册范围的子块也能领：
+  注册 `0:24` 可以接 `0:8` 的活，注册 `0:8,8:16` 可以接 `0:16`。
+- **矿工 token 不用自己找**：网关要求 `X-Miner-Token` 并在首次
+  注册时绑定到你的 owner（TOFU）。没配 token 时矿工会自动生成
+  并存到当前目录 `.alkaid-miner-token`（600 权限，`--token-file`
+  可改路径），之后重启自动复用。**这个文件别丢**——丢了同一
+  owner 会被网关拒（token 对不上绑定）。已经手动绑过 token 的
+  用 `--token <你的token>` 或写进 miner.json。
 - **C 引擎（install.sh 默认构建并启用）**：矿工包带 `shard-c/`
   源码，`sh install.sh` 默认尝试构建纯手写 kernel 版
   （`shard_c_nodnnl`，无第三方依赖），成功就自动设置

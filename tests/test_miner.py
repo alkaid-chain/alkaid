@@ -17,7 +17,7 @@ class FakeCall:
         self.tasks = list(tasks); self.gw_fail = gateway_failures
         self.eng_fail = engine_failures; self.completed = []; self.abandoned = []
         self.registers = 0; self.polls = 0
-    def __call__(self, url, data=None, timeout=30):
+    def __call__(self, url, data=None, timeout=30, headers=None):
         if "/miner/register" in url:
             if self.gw_fail: self.gw_fail -= 1; raise ConnectionError("gw down")
             self.registers += 1; return {"ok": True}
@@ -67,8 +67,8 @@ def test_gateway_reconnect_with_backoff():
     fake = FakeCall(tasks=[TASK], gateway_failures=3)
     mc = client(fake, once=False)
     orig_poll = fake.__call__
-    def stop_after_complete(url, data=None, timeout=30):
-        r = orig_poll(url, data, timeout)
+    def stop_after_complete(url, data=None, timeout=30, headers=None):
+        r = orig_poll(url, data, timeout, headers=headers)
         if "/miner/complete" in url: mc.request_stop()
         return r
     mc.call = stop_after_complete
@@ -83,8 +83,8 @@ def test_circuit_breaker_opens_and_recovers():
     mc = MinerClient(cfg(mock=False), call_fn=fake, sleep=lambda s: clock.__setitem__(0, clock[0] + 31),
                      log=lambda *a: None, breaker=br)
     orig = fake.__call__
-    def stop_after(url, data=None, timeout=30):
-        r = orig(url, data, timeout)
+    def stop_after(url, data=None, timeout=30, headers=None):
+        r = orig(url, data, timeout, headers=headers)
         if "/miner/complete" in url: mc.request_stop()
         return r
     mc.call = stop_after
@@ -98,8 +98,8 @@ def test_graceful_stop_abandons_current_task():
     orig = fake.__call__
     # mock engine path doesn't call out; simulate Ctrl+C arriving via poll hook:
     # stop is requested while task in hand -> complete must not be submitted.
-    def hook(url, data=None, timeout=30):
-        r = orig(url, data, timeout)
+    def hook(url, data=None, timeout=30, headers=None):
+        r = orig(url, data, timeout, headers=headers)
         if "/miner/poll" in url and r["task"]: mc.request_stop()
         return r
     mc.call = hook

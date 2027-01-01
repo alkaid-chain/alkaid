@@ -160,7 +160,13 @@ class MinerProfile:
         return round(self.decl_lps / self.meas_lps, 3)
 
     def covers(self, a, b, embed, head):
-        return ((a, b) in self.ranges and (not embed or self.embed)
+        cur = a
+        for x, y in sorted(self.ranges):
+            if x <= cur < y:
+                cur = y
+                if cur >= b:
+                    break
+        return (cur >= b and (not embed or self.embed)
                 and (not head or self.head))
 
     def predict_ms(self, layers, act_bytes=0, prev_region=None,
