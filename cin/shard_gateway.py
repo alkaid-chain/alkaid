@@ -535,9 +535,15 @@ class ShardBook:
         for redispatches: only fresh primaries earn hedge credit,
         so retries cannot inflate the +5% hedge budget."""
         bi = job.block_idx
+        miner = self.miners.get(job.assigned.get(bi) or "")
+        if miner is None:
+            # Assigned miner was phi-evicted / never registered:
+            # job waits for _sweep to re-pick; never KeyError the
+            # gateway entry point (prod 2027-01-01: evicted miner
+            # broke /stats shard section and /shard/job).
+            return False
         inp = self._block_input(job)
-        self.miners[job.assigned[bi]].queue.append(
-            self._block_task(job, self.miners[job.assigned[bi]]))
+        miner.queue.append(self._block_task(job, miner))
         job.block_dispatched_at = time.time()
         job.hedge = None
         if earn:
@@ -1131,25 +1137,31 @@ class ShardBook:
                                  require_jacobi=bool(
                                      job.jacobi_window
                                      and bi == len(job.blocks) - 1))
-                job.hop_rejects.append({
-                    "step": job.step, "block_idx": bi, "miner": cur,
-                    "reason": "block dispatch timeout"})
-                dead = self.miners.get(cur)
-                if dead is not None and dead.profile is not None:
-                    dead.profile.observe(0, b - a, ok=False)
-                if alt is not None:
-                    job.assigned[bi] = alt.id
-                # dual-cache resume: cached input of THIS block is
-                # re-dispatched; earlier blocks are not recomputed
-                cached = job.checkpoint.resume(job.id, job.step, bi)
-                if cached is not None and bi > 0:
-                    job.cur_input = cached
-                job.resume_events.append({
-                    "step": job.step, "block_idx": bi,
-                    "from_miner": cur, "to_miner": job.assigned[bi],
-                    "saved_blocks": bi,
-                    "cached_bytes": len(cached) if cached else 0})
-                self._dispatch(job, earn=False)  # resets clock
+                if alt is None and cur not in self.miners:
+                    # Assigned miner evicted and no replacement yet:
+                    # wait, retry the pick in ~5s, no reject spam.
+                    job.block_dispatched_at = \
+                        now - self.task_timeout_s + 5
+                else:
+                    job.hop_rejects.append({
+                      "step": job.step, "block_idx": bi, "miner": cur,
+                      "reason": "block dispatch timeout"})
+                    dead = self.miners.get(cur)
+                    if dead is not None and dead.profile is not None:
+                        dead.profile.observe(0, b - a, ok=False)
+                    if alt is not None:
+                        job.assigned[bi] = alt.id
+                    # dual-cache resume: cached input of THIS block is
+                    # re-dispatched; earlier blocks are not recomputed
+                    cached = job.checkpoint.resume(job.id, job.step, bi)
+                    if cached is not None and bi > 0:
+                        job.cur_input = cached
+                    job.resume_events.append({
+                        "step": job.step, "block_idx": bi,
+                        "from_miner": cur, "to_miner": job.assigned[bi],
+                        "saved_blocks": bi,
+                        "cached_bytes": len(cached) if cached else 0})
+                    self._dispatch(job, earn=False)  # resets clock
             for key, info in list(job.pending_audits.items()):
                 if info["mode"] != "redundant" or \
                         now - info["dispatched_at"] \
