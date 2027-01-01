@@ -4,7 +4,7 @@
 
 测试网端点（2027-01-01 实测）：
 
-- 链 RPC： `http://rpc.generalintelligence.top:25748/` (JSON-RPC 2.0 over HTTP POST; backup `http://s1.ct8.pl:25748/`)
+- 链 RPC： `https://generalintelligence.top/rpc.php` (JSON-RPC 2.0 over HTTP POST; backup `http://s1.ct8.pl:25748/`)
 - P2P： `node.generalintelligence.top:53330`
 - 网关： `https://generalintelligence.top/gateway`
 - 官网： `https://generalintelligence.top/`
@@ -41,18 +41,18 @@ POST JSON-RPC 2.0。错误格式： `{"error":{"code":-32000,"message":"..."}}`.
 示例（已对公开端点实测）：
 
 ```bash
-curl -s -X POST http://rpc.generalintelligence.top:25748/ \
+curl -s -X POST https://generalintelligence.top/rpc.php \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"alkaid_height","params":{}}'
 # {"id":1,"jsonrpc":"2.0","result":{"height":405736}}
 
-curl -s -X POST http://rpc.generalintelligence.top:25748/ \
+curl -s -X POST https://generalintelligence.top/rpc.php \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"alkaid_stats","params":{}}'
 # {"result":{"height":405737,"miners":6,"models":24,"open_orders":0,
 #  "settled_tasks":17,"total_issued_micro":10000000000000, ...}}
 
-curl -s -X POST http://rpc.generalintelligence.top:25748/ \
+curl -s -X POST https://generalintelligence.top/rpc.php \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"alkaid_balance","params":{"account":"<64-hex account>"}}'
 # {"result":{"balance":33982,"non_redeemable":33982,"redeemable":0,"stake":50000,"unit":"micro-ACU"}}

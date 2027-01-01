@@ -7,7 +7,7 @@
 开源仓：https://github.com/alkaid-chain/alkaid （链、网关、矿工客户端、
 分片 C 引擎都在里面；矿工包只是预打包的快照，源码以仓为准）。
 
-链浏览器式查询走公开 RPC：`http://rpc.generalintelligence.top:25748/`
+链浏览器式查询走公开 RPC：`https://generalintelligence.top/rpc.php`
 （JSON-RPC POST，方法 `alkaid_stats` / `alkaid_balance` / `alkaid_miners` /
 `alkaid_models` / `alkaid_orders`）。
 
