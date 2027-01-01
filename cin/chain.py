@@ -15,7 +15,7 @@ Per-token pricing (see PRICING.md): payment = price * (in+out)/1M,
 floored at the minimum charge. Escrow and settle use the same amount
 (chain requires escrow == payment exactly).
 """
-import hashlib, json, os, queue, struct, threading, time, urllib.request
+import hashlib, json, os, queue, re, struct, threading, time, urllib.request
 
 # model name -> (model_id, version) on-chain registry
 MODEL_IDS = {"minicpm5-1b": (19, 2), "minicpm5-2b": (20, 2),  # v2 = real HF weights_hash
@@ -30,13 +30,53 @@ DEFAULT_PRICES = {"minicpm4-0.5b": 8000, "minicpm5-1b": 15000,
                   "minicpm5-2b": 30000, "minicpm4-8b": 80000,
                   "qwen4-35b-a3b": 60000}
 
-def price_micro(model, in_tok, out_tok):
+_tok_cache = None
+def count_tokens(text):
+    """S-fix #6: real token count when ALKAID_TOKENIZER is set,
+    else conservative BPE estimate -- never len(prompt) chars
+    (~4x overpay on English). CJK char ~1 tok, alnum runs
+    ~4 chars/tok, punctuation ~1 tok. <= char count."""
+    global _tok_cache
+    text = text or ""
+    if not text:
+        return 0
+    path = os.environ.get("ALKAID_TOKENIZER")
+    if path:
+        try:
+            if _tok_cache is None:
+                from .shard import Tokenizer
+                _tok_cache = Tokenizer(path)
+            return max(1, len(_tok_cache.encode(text)))
+        except Exception:
+            pass
+    n = 0
+    for run in re.findall(r"[A-Za-z0-9]+|[^A-Za-z0-9\s]|\s+", text):
+        if run.isspace():
+            continue
+        if run.isascii() and run.isalnum():
+            n += -(-len(run) // 4)
+        elif len(run) == 1 and ord(run) > 0x2E7F:
+            n += 1
+        else:
+            n += max(1, -(-len(run.encode("utf-8")) // 4))
+    return max(1, min(n, len(text)))
+
+def price_micro(model, in_tok, out_tok, shard_bytes=None):
+    """Buyer-paid total. shard_bytes (smallest shard granularity
+    serving the job) applies the Hong-Kung surcharge: bytes/token
+    propto 1/sqrt(M), shards <4MB pay sqrt(4MB/M) (cap 4x, see
+    god_mech.hk_surcharge + PRICING.md). None / >=4MB = legacy
+    price. Surcharge raises the escrow==settle total; mints
+    nothing, redeemable unchanged."""
     table = dict(DEFAULT_PRICES)
     override = os.environ.get("ALKAID_PRICE_JSON")
     if override:
         table.update({k: int(v) for k, v in json.loads(override).items()})
     per_1m = table[model]
     amount = per_1m * (in_tok + out_tok) // 1_000_000
+    if shard_bytes:
+        from .god_mech import hk_surcharge
+        amount = int(amount * hk_surcharge(shard_bytes))
     return max(amount, int(os.environ.get("ALKAID_MIN_PAYMENT_MICRO", "2000")))
 
 # --- ed25519 (RFC 8032 reference math, sign only; slow but fine here) ---
@@ -213,9 +253,10 @@ def maybe_settle(task, miner_owner):
         threading.Thread(target=_worker, args=(chain,),
                          daemon=True).start()
         _started = True
-    in_tok = max(1, len(task.prompt))  # real prompt char count (upper bound)
+    in_tok = max(1, count_tokens(task.prompt))
+    counted_out = count_tokens(task.result or "")
     out_tok = max(1, min(int(task.out_tokens), task.max_tokens,
-                         max(1, len(task.result or ""))))  # C2 caps
+                         max(1, int(counted_out * 1.5) + 1)))
     payment = min(price_micro(task.model, in_tok, out_tok),
                   int(os.environ.get("ALKAID_MAX_PAYMENT_MICRO", "1000000")))
     if in_tok + out_tok < MIN_TOKENS:  # W floor: pad in_tokens, declared,

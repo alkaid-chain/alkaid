@@ -36,14 +36,27 @@ fn args_all(args: &[String], name: &str) -> Vec<String> {
     args.windows(2).filter(|w| w[0] == name).map(|w| w[1].clone()).collect()
 }
 
+static DEV_KEY_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn note_dev_key(what: &str) {
+    DEV_KEY_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("warning: dev key in use ({what}); refused on \
+               non-loopback/production binds");
+}
+
 /// 64-hex entry = raw account id; anything else = dev label.
+/// S-fix #12: a 64-char entry that is not valid hex is a typo'd
+/// account id, NOT a dev label -- fail loudly instead of silently
+/// deriving a known key.
 fn parse_validator(entry: &str) -> alkaid_chain::AccountId {
     let e = entry.trim();
     if e.len() == 64 {
-        if let Some(b) = alkaid_chain::crypto::from_hex(e) {
-            if let Ok(a) = <[u8; 32]>::try_from(b.as_slice()) { return a; }
-        }
+        let b = alkaid_chain::crypto::from_hex(e)
+            .unwrap_or_else(|| panic!(
+                "validator entry is 64 chars but not hex: {e}"));
+        return <[u8; 32]>::try_from(b.as_slice()).unwrap();
     }
+    note_dev_key("validator label");
     Keypair::dev(e).account()
 }
 
@@ -53,14 +66,16 @@ fn load_keypair(args: &[String]) -> Keypair {
             .unwrap_or_else(|e| panic!("read seed file {path}: {e}"));
         let s = content.trim();
         if s.len() == 64 {
-            if let Some(b) = alkaid_chain::crypto::from_hex(s) {
-                if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
-                    return Keypair::from_seed(seed);
-                }
-            }
+            let b = alkaid_chain::crypto::from_hex(s)
+                .unwrap_or_else(|| panic!(
+                    "seed file is 64 chars but not hex"));
+            let seed = <[u8; 32]>::try_from(b.as_slice()).unwrap();
+            return Keypair::from_seed(seed);
         }
+        note_dev_key("seed-file label");
         return Keypair::dev(s);
     }
+    note_dev_key("--seed label");
     Keypair::dev(&arg(args, "--seed").unwrap_or_else(|| "validator-1".into()))
 }
 
@@ -75,9 +90,26 @@ fn run_node(args: &[String]) {
     for w in args.windows(2) {
         if w[0] == "--fund" {
             if let Some((label, amt)) = w[1].split_once(':') {
+                note_dev_key("--fund label");
                 allocations.push((Keypair::dev(label).account(), alkaid_chain::AcuBalance::from_micro(amt.parse().unwrap_or(0))));
             }
         }
+    }
+    // S-fix #12: dev keys (known to anyone) are refused when the
+    // node would be reachable beyond loopback, or in production
+    // mode, unless the operator explicitly overrides.
+    let non_loopback = ["--rpc", "--p2p"].iter()
+        .filter_map(|f| arg(args, f))
+        .any(|a| !(a.starts_with("127.") || a.starts_with("localhost")
+                   || a.starts_with("[::1]") || a.starts_with("unix:")));
+    let production = non_loopback
+        || std::env::var("ALKAID_PRODUCTION").as_deref() == Ok("1");
+    if production
+        && DEV_KEY_USED.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var("ALKAID_ALLOW_DEV_KEYS").as_deref() != Ok("1") {
+        panic!("dev keys refused on non-loopback/production node; \
+                use --seed-file with a 64-hex seed and hex \
+                --validators (or ALKAID_ALLOW_DEV_KEYS=1)");
     }
     let node = Node::open(data, validators, allocations, Some(kp.clone()))
         .expect("open node");
@@ -88,7 +120,7 @@ fn run_node(args: &[String]) {
     for peer in &peers {
         match sync_with_peer(peer, &shared) {
             Ok(()) => println!("synced with {peer}, height={}",
-                shared.lock().unwrap().chain.state.height),
+                shared.lock().unwrap_or_else(|e| e.into_inner()).chain.state.height),
             Err(e) => eprintln!("peer sync failed {peer}: {e}"),
         }
     }
@@ -117,7 +149,7 @@ fn run_node(args: &[String]) {
                 // regardless of tick phase across validators.
                 std::thread::sleep(std::time::Duration::from_millis(interval.min(100)));
                 let (block, mut pending, height, finalized) = {
-                    let mut node = n.lock().unwrap();
+                    let mut node = n.lock().unwrap_or_else(|e| e.into_inner());
                     // Pace to one block per interval across the set:
                     // only produce once the tip is at least one
                     // interval old (genesis height 0 exempt).
@@ -139,7 +171,7 @@ fn run_node(args: &[String]) {
                     && !peers.is_empty() {
                     last_sync = std::time::Instant::now();
                     for peer in &peers { let _ = sync_with_peer(peer, &n); }
-                    let mut node = n.lock().unwrap();
+                    let mut node = n.lock().unwrap_or_else(|e| e.into_inner());
                     if node.chain.finalized_height() < node.chain.state.height {
                         node.bft_timeout();
                     }
@@ -168,7 +200,7 @@ fn run_node(args: &[String]) {
                         if seen.insert(k) { batch.push(sv); }
                     }
                     {
-                        let mut node = n.lock().unwrap();
+                        let mut node = n.lock().unwrap_or_else(|e| e.into_inner());
                         for sv in &batch { let _ = node.add_vote(sv.clone()); }
                         pending.extend(node.take_outbox_votes());
                     }

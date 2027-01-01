@@ -92,16 +92,16 @@ def test_poll_complete_require_token_when_registry_enforced():
     finally:
         srv.shutdown(); _reset()
 
-def test_tofu_bound_owner_enforced_legacy_unbound_allowed():
+def test_tofu_bound_owner_enforced_legacy_unbound_rejected():
     gw.net = Network(audit_rate=0.0001)
     gw.configure(miner_tokens={}, require_token=True)
     srv, base = _serve()
     try:
-        # legacy miner registered before auth existed: no binding -> compat
+        # S-fix #7: legacy unbound miner rejected by default
         gw.net.register(Miner("legacy", "carol", "mock", 24, [MODEL]))
         gw.net.submit("bob", MODEL, "hello")
         code, r = _call(base, "/miner/poll?miner_id=legacy")
-        assert code == 200 and r["task"]
+        assert code == 401, (code, r)
         # TOFU: first register binds alice->token, then poll needs it
         code, _ = _call(base, "/miner/register", REG,
                         headers={"X-Miner-Token": "first"})

@@ -587,6 +587,7 @@ class ShardMinerClient:
         body = {"id": self.mid, "owner": self.cfg.owner,
                 "ranges": [list(r) for r in self.ranges],
                 "embed": self.embed, "head": self.head,
+                "jacobi": True, "comp": self.S.comp_available(),
                 "bond_contract_id": self.cfg.shard_bond_contract,
                 # Direct endpoint announcement: the gateway is only a
                 # discovery directory here; decentralized clients call
@@ -608,8 +609,11 @@ class ShardMinerClient:
 
     def _run_task_c(self, task, inp):
         """C engine path (shard-c/shard_c block). Bit-identical to the
-        Python path; returns (out_bytes_or_None, next_token, logits_hash).
-        Raises on any failure so the caller can fall back to Python."""
+        Python path; returns (out_bytes_or_None, next_token,
+        logits_hash, next_tokens).  next_tokens (argmax at every
+        position) only for Jacobi head tasks (impl-2), via
+        --logits-output.  Raises on any failure so the caller can
+        fall back to Python."""
         import json as _json, tempfile
         a, b = task["layers"]
         bin_path = (getattr(self.cfg, "shard_c_bin", None)
@@ -627,8 +631,12 @@ class ShardMinerClient:
                 with open(in_path, "wb") as f:
                     f.write(inp)
                 cmd += ["--input", in_path, "--T", str(task["T"])]
+            jacobi = bool(task.get("jacobi_window")) and task["head"]
+            lg_path = os.path.join(td, "logits.bin")
             if task["head"]:
                 cmd += ["--head"]
+                if jacobi:
+                    cmd += ["--logits-output", lg_path]
             r = subprocess.run(cmd, capture_output=True, text=True,
                                timeout=3600)
             if r.returncode != 0:
@@ -636,9 +644,15 @@ class ShardMinerClient:
                     f"shard_c exit {r.returncode}: {r.stderr.strip()}")
             if task["head"]:
                 head = _json.loads(r.stdout.strip().splitlines()[-1])
-                return None, head["next_token"], head["logits_hash"]
+                nts = None
+                if jacobi:
+                    import numpy as _np
+                    lg = _np.fromfile(lg_path, dtype="<i8").reshape(
+                        task["T"], -1)
+                    nts = [int(v) for v in _np.argmax(lg, axis=1)]
+                return None, head["next_token"], head["logits_hash"], nts
             with open(out_path, "rb") as f:
-                return f.read(), None, None
+                return f.read(), None, None, None
 
     def compute_block(self, task, inp):
         """Compute one shard block. Returns dict with output_b64 (or
@@ -652,31 +666,44 @@ class ShardMinerClient:
         S = self.S
         a, b = task["layers"]
         t0 = time.time()
-        out = nxt = logits_hash = None
+        out = nxt = logits_hash = next_tokens = None
         engine = "python"
         c_bin = (getattr(self.cfg, "shard_c_bin", None)
                  or os.environ.get("CIN_SHARD_C_BIN"))
         if c_bin:
             try:
-                out, nxt, logits_hash = self._run_task_c(task, inp)
+                out, nxt, logits_hash, next_tokens = \
+                    self._run_task_c(task, inp)
                 engine = "c"
             except Exception as e:
                 if os.environ.get("CIN_SHARD_C_STRICT") == "1":
                     raise
                 self.log(f"shard C binary failed ({e}); Python fallback")
-                out = nxt = logits_hash = None
+                out = nxt = logits_hash = next_tokens = None
         if engine == "python":
-            if task["embed"]:
+            if task["head"]:
+                if task["embed"]:
+                    toks = _json.loads(inp.decode())
+                    nxt, logits_b = S.block_forward(
+                        self.sw, a, b, None, embed_tokens=toks,
+                        head=True)
+                else:
+                    x = S.iface_decode(inp, task["T"], task["bits"])
+                    nxt, logits_b = S.block_forward(
+                        self.sw, a, b, x, head=True)
+                logits_hash = S.sha256_hex(logits_b)
+                out = None
+                if task.get("jacobi_window"):
+                    import numpy as _np
+                    lg = _np.frombuffer(logits_b, dtype="<i8").reshape(
+                        task["T"], -1)
+                    next_tokens = [int(v) for v in
+                                   _np.argmax(lg, axis=1)]
+            elif task["embed"]:
                 toks = _json.loads(inp.decode())
                 x = S.block_forward(self.sw, a, b, None,
                                     embed_tokens=toks)
                 out = S.iface_encode(x, task["bits"])
-            elif task["head"]:
-                x = S.iface_decode(inp, task["T"], task["bits"])
-                nxt, logits_b = S.block_forward(self.sw, a, b, x,
-                                                head=True)
-                logits_hash = S.sha256_hex(logits_b)
-                out = None
             else:
                 x = S.iface_decode(inp, task["T"], task["bits"])
                 y = S.block_forward(self.sw, a, b, x)
@@ -687,7 +714,14 @@ class ShardMinerClient:
                 out = bytes([out[0] ^ 1]) + out[1:]
             if nxt is not None:
                 nxt = nxt + 1
-        if task["head"]:
+            if next_tokens is not None:
+                next_tokens = next_tokens[:-1] + [next_tokens[-1] + 1]
+        if task["head"] and task.get("jacobi_window"):
+            # hash-chain commitment matches gateway _out_bytes
+            out_bytes = (_struct.pack("<q", task["T"])
+                         + _struct.pack(f"<{task['T']}q", *next_tokens)
+                         + bytes.fromhex(logits_hash))
+        elif task["head"]:
             out_bytes = (_struct.pack("<q", int(nxt))
                          + bytes.fromhex(logits_hash))
         else:
@@ -698,10 +732,19 @@ class ShardMinerClient:
                   "output_hash": S.block_hash(
                       task.get("prev_hash", ""),
                       int(task.get("block_idx", 0)), inp, out_bytes)}
+        if task.get("output_comp") and out is not None:
+            # ALC1 transport frame; output_hash above already
+            # commits to canonical `out`
+            result["output_b64"] = _b64.b64encode(
+                S.comp_encode_raw(out, task["T"],
+                                  task["bits"])).decode()
+            result["output_comp"] = True
         if task["head"]:
             result["next_token"] = int(nxt)
             result["logits_hash"] = logits_hash
-        else:
+            if next_tokens is not None:
+                result["next_tokens"] = next_tokens
+        elif "output_b64" not in result:
             result["output_b64"] = _b64.b64encode(out).decode()
         return result
 
@@ -709,6 +752,13 @@ class ShardMinerClient:
         import base64 as _b64, hashlib as _hl
         a, b = task["layers"]
         inp = _b64.b64decode(task["input_b64"])
+        if task.get("input_comp"):
+            try:
+                inp = self.S.comp_decode_raw(inp, task["T"],
+                                             task["bits"])
+            except Exception as e:
+                return {"accepted": False,
+                        "error": f"input_comp undecodable: {e}"}
         ok, reason = verify_hop(task, inp)
         if not ok:
             # altered/swapped input: refuse, gateway redispatches
@@ -733,7 +783,8 @@ class ShardMinerClient:
                                               "shard_retro_audit"),
                 "input_hash": _hl.sha256(inp).hexdigest(),
                 "output_hash": res.get("output_hash")}
-        for k in ("output_b64", "next_token", "logits_hash"):
+        for k in ("output_b64", "output_comp", "next_token",
+                  "logits_hash", "next_tokens"):
             if k in res:
                 body[k] = res[k]
         r = self._gw(self.cfg.gateway + "/shard/complete", body,
@@ -756,6 +807,7 @@ class ShardMinerClient:
                                   or os.environ.get("CIN_SHARD_C_BIN"))
                           else "python",
                 "endpoint": getattr(self.cfg, "shard_endpoint", None),
+                "jacobi": True, "comp": self.S.comp_available(),
                 "bond_contract_id": self.cfg.shard_bond_contract}
 
     def serve(self):
@@ -811,6 +863,9 @@ class ShardMinerClient:
                             "bits": int(task.get("bits", 32)),
                             "T": int(task["T"])}
                     inp = _b64.b64decode(task["input_b64"])
+                    if task.get("input_comp"):
+                        inp = miner.S.comp_decode_raw(
+                            inp, task["T"], task["bits"])
                     if task.get("input_hash") and \
                             miner.S.sha256_hex(inp) != task["input_hash"]:
                         return self._json(400, {"error": "input_hash mismatch"})

@@ -2,7 +2,10 @@
  *
  * Bit-exact implementation of the integer spec in cin/shard.py:
  * activations int32 fixed point 2^16 (carried in int64 buffers),
- * weights int16 with per-matrix power-of-two scale FW, LUT
+ * weights int16 with per-matrix power-of-two scale FW (v3 tier) or
+ * int8 with per-output-row power-of-two FW (int8 tier, manifest
+ * "weight_bits": 8; norm vectors per-vector FW, embedding per-row
+ * int8, activations/LUTs unchanged), LUT
  * nonlinearities (luts.h, generated from the Python spec tables),
  * symmetric rshift_round, integer rmsnorm, LUT softmax, attention
  * score scale 46341>>19. Same input -> bit-identical output vs the
@@ -17,12 +20,13 @@
  *    (checked per matmul; scalar int64 fallback otherwise).
  *  - dnnl: oneDNN s8/u8 x s8 -> s32 matmul (no scales, no zero
  *    points, no float in the primitive) over 8 byte planes:
- *    x = b0+256*b1+65536*b2+2^24*b3 (b0..b2 u8, b3 s8),
+ *    x = b0+256*b1+65536*b2+2^24*b3 (b0..b2 u8, b3 s8 fed biased
+ *    as u3=b3+128 with -128*rowsum(c_j) correction),
  *    W = c0+256*c1 (c0 u8, c1 s8), c0 = c0s+128 =>
  *    b_i*c0 = b_i*c0s + 128*b_i (correction is column-independent).
  *    Plane acc bound: K<=4608, |prod|<=255*128 => |acc|<=1.51e8.
  *    Weight planes are derived files mmap'd from the plane dir.
- *    Used by `auto` only for rows>=CIN_DNNL_MIN_ROWS (default 32):
+ *    Used by `auto` only for rows>=CIN_DNNL_MIN_ROWS (default 8):
  *    oneDNN primitive setup + GEMV-shape overhead loses to hand at
  *    decode/block shapes (see BENCH.md kernel selection).
  *  - scalar: plain int64 loops (baseline / fallback).
@@ -49,10 +53,15 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <immintrin.h>
 #include <omp.h>
 #ifndef CIN_NO_DNNL
 #include <oneapi/dnnl/dnnl.h>
+#endif
+#ifdef CIN_HAVE_BROTLI
+#include <brotli/encode.h>
+#include <brotli/decode.h>
 #endif
 #include "luts.h"
 
@@ -71,6 +80,8 @@
 
 static void die(const char* msg) { fprintf(stderr, "shard_c: %s\n", msg); exit(1); }
 static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
+static double cpu_s(void) { struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_utime.tv_sec + ru.ru_utime.tv_usec*1e-6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec*1e-6; }
 static void* xmalloc(size_t n) { void* p = malloc(n ? n : 1); if (!p) die("oom"); return p; }
 static void* xcalloc(size_t n, size_t s) { void* p = calloc(n ? n : 1, s); if (!p) die("oom"); return p; }
 
@@ -135,7 +146,8 @@ static void sha256_hex(const void* data, size_t n, char out[65]) {
 
 /* ---------- spec primitives (mirror cin/shard.py exactly) ---------- */
 static inline int64_t rshift_round(int64_t acc, int s) {
-    if (s <= 0) return acc;
+    if (s < 0) return acc << (-s); /* exact; FW<0 only if |w|max>qmax */
+    if (s == 0) return acc;
     int64_t half = 1LL << (s - 1);
     return acc >= 0 ? (acc + half) >> s : -((-acc + half) >> s);
 }
@@ -159,7 +171,7 @@ static unsigned __int128 isqrt128(unsigned __int128 n) {
 static void rmsnorm_int(const int64_t* x, const int16_t* lnw, int FW_ln, int64_t* out, int rows) {
     const int64_t eps = 4295; /* round(1e-6 * 2^32) */
     int sh = FA - FW_ln;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(rows > 4)
     for (int t = 0; t < rows; t++) {
         const int64_t* row = x + (size_t)t * H;
         unsigned __int128 ss = 0;
@@ -179,7 +191,7 @@ static void rmsnorm_int(const int64_t* x, const int16_t* lnw, int FW_ln, int64_t
 }
 /* in-place rope on (rows, nheads, HD) int64; pos per row */
 static void rope_int(int64_t* x, int rows, int nheads, const int* pos) {
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(rows > 4)
     for (int t = 0; t < rows; t++) {
         const int32_t* cos_t = ROPE_COS + (size_t)pos[t] * HD;
         const int32_t* sin_t = ROPE_SIN + (size_t)pos[t] * HD;
@@ -211,10 +223,13 @@ static void softmax_int(const int64_t* scores, int n, int64_t* p) {
 
 /* ---------- weights (mmap .npy cache + manifest FW) ---------- */
 typedef struct {
-    const int16_t* w;   /* [out][in] */
+    const int16_t* w;   /* [out][in], int16 tier */
+    const int8_t* w8;   /* [out][in], int8 tier (exactly one set) */
     int out, in, fw;
+    int* fw_row;        /* per-output-row FW (int8 tier), else NULL */
     char name[32];
     const int8_t* plane[2]; /* dnnl byte planes, mmap'd, lazy */
+    int32_t* wrowsum[2];    /* per-output-row plane sums (b3 bias corr) */
 } Mat;
 typedef struct {
     char dir[1024];
@@ -223,6 +238,9 @@ typedef struct {
     const int16_t* ln2[LAYERS]; int ln2_fw[LAYERS];
     Mat lm; const int16_t* fn; int fn_fw;
     const uint16_t* embed; /* [VOCAB][H] bf16 bits */
+    const int8_t* embed8;  /* [VOCAB][H] int8 tier */
+    int* embed_fw;         /* per-row FW for embed8 */
+    int weight_bits;
     int loaded_a, loaded_b; /* layer range actually mmap'd */
     int have_head, have_embed;
 } Weights;
@@ -265,18 +283,58 @@ static int manifest_fw(const char* man, const char* name) {
     if (!p) { fprintf(stderr, "shard_c: manifest missing %s\n", name); exit(1); }
     return atoi(p + strlen(pat));
 }
+/* FW registry value: scalar, or [f0,f1,...] per output row. */
+static int manifest_fw_rows(const char* man, const char* name, int out,
+                            int** fw_row) {
+    char pat[64]; snprintf(pat, sizeof pat, "\"%s\":", name);
+    const char* p = strstr(man, pat);
+    if (!p) { fprintf(stderr, "shard_c: manifest missing %s\n", name); exit(1); }
+    p += strlen(pat);
+    while (*p == ' ') p++;
+    *fw_row = NULL;
+    if (*p != '[') return atoi(p);
+    int* rows = xmalloc((size_t)out * 4);
+    p++;
+    for (int i = 0; i < out; i++) {
+        char* end; rows[i] = (int)strtol(p, &end, 10);
+        if (end == p) die("bad fw list in manifest");
+        p = end;
+        while (*p == ' ' || *p == ',') p++;
+    }
+    *fw_row = rows;
+    return rows[0];
+}
+static inline int mat_fw(const Mat* m, int n) {
+    return m->fw_row ? m->fw_row[n] : m->fw;
+}
 static void load_mat(Weights* W, Mat* m, const char* name, int out, int in, const char* man) {
     char path[1200]; snprintf(path, sizeof path, "%s/%s.npy", W->dir, name);
-    m->w = mmap_npy(path, "<i2", (size_t)out * in, 2);
-    m->out = out; m->in = in; m->fw = manifest_fw(man, name);
+    m->w = NULL; m->w8 = NULL;
+    if (W->weight_bits == 8)
+        m->w8 = mmap_npy(path, "|i1", (size_t)out * in, 1);
+    else
+        m->w = mmap_npy(path, "<i2", (size_t)out * in, 2);
+    m->out = out; m->in = in;
+    m->fw = manifest_fw_rows(man, name, out, &m->fw_row);
     snprintf(m->name, sizeof m->name, "%s", name);
     m->plane[0] = m->plane[1] = NULL;
+    m->wrowsum[0] = m->wrowsum[1] = NULL;
+}
+/* norm vector: int16 tier mmap; int8 tier widened copy (H elems) */
+static const int16_t* load_ln(Weights* W, const char* dir, const char* name) {
+    char path[1200]; snprintf(path, sizeof path, "%s/%s.npy", dir, name);
+    if (W->weight_bits != 8) return mmap_npy(path, "<i2", H, 2);
+    const int8_t* src = mmap_npy(path, "|i1", H, 1);
+    int16_t* dst = xmalloc(H * 2);
+    for (int i = 0; i < H; i++) dst[i] = src[i];
+    return dst;
 }
 static void weights_load(Weights* W, const char* dir, int a, int b, int embed, int head) {
     memset(W, 0, sizeof *W);
     snprintf(W->dir, sizeof W->dir, "%s", dir);
     char path[1200]; snprintf(path, sizeof path, "%s/manifest.json", dir);
     char* man = read_file(path, NULL);
+    W->weight_bits = strstr(man, "\"weight_bits\": 8") ? 8 : 16;
     W->loaded_a = a; W->loaded_b = b; W->have_embed = embed; W->have_head = head;
     for (int li = a; li < b; li++) {
         for (int k = 0; k < 7; k++) {
@@ -285,26 +343,42 @@ static void weights_load(Weights* W, const char* dir, int a, int b, int embed, i
         }
         char name[32];
         snprintf(name, sizeof name, "L%d.ln1", li);
-        snprintf(path, sizeof path, "%s/%s.npy", dir, name);
-        W->ln1[li] = mmap_npy(path, "<i2", H, 2); W->ln1_fw[li] = manifest_fw(man, name);
+        W->ln1[li] = load_ln(W, dir, name); W->ln1_fw[li] = manifest_fw(man, name);
         snprintf(name, sizeof name, "L%d.ln2", li);
-        snprintf(path, sizeof path, "%s/%s.npy", dir, name);
-        W->ln2[li] = mmap_npy(path, "<i2", H, 2); W->ln2_fw[li] = manifest_fw(man, name);
+        W->ln2[li] = load_ln(W, dir, name); W->ln2_fw[li] = manifest_fw(man, name);
     }
     if (embed) {
-        snprintf(path, sizeof path, "%s/embed_bf16.npy", dir);
-        W->embed = mmap_npy(path, "<u2", (size_t)VOCAB * H, 2);
+        int embed_bits = strstr(man, "\"embed_bits\": 8") ? 8 : 16;
+        const char* eb = getenv("CIN_EMBED_BITS"); /* A/B override */
+        if (eb) embed_bits = atoi(eb);
+        if (embed_bits == 8) {
+            snprintf(path, sizeof path, "%s/embed_i8.npy", dir);
+            W->embed8 = mmap_npy(path, "|i1", (size_t)VOCAB * H, 1);
+            manifest_fw_rows(man, "embed_fw", VOCAB, &W->embed_fw);
+            if (!W->embed_fw) die("manifest missing embed_fw list");
+        } else {
+            snprintf(path, sizeof path, "%s/embed_bf16.npy", dir);
+            W->embed = mmap_npy(path, "<u2", (size_t)VOCAB * H, 2);
+        }
     }
     if (head) {
         load_mat(W, &W->lm, "lm", VOCAB, H, man);
-        snprintf(path, sizeof path, "%s/fn.npy", dir);
-        W->fn = mmap_npy(path, "<i2", H, 2); W->fn_fw = manifest_fw(man, "fn");
+        W->fn = load_ln(W, dir, "fn"); W->fn_fw = manifest_fw(man, "fn");
     }
     free(man);
 }
 static void embed_rows(Weights* W, const int* toks, int n, int64_t* x) {
     for (int t = 0; t < n; t++) {
         if (toks[t] < 0 || toks[t] >= VOCAB) die("token out of range");
+        if (W->embed8) { /* value = w_i8 * 2^(FA-FW[row]), exact */
+            const int8_t* row = W->embed8 + (size_t)toks[t] * H;
+            int sh = FA - W->embed_fw[toks[t]];
+            for (int i = 0; i < H; i++)
+                x[(size_t)t * H + i] = sh >= 0
+                    ? (int64_t)row[i] << sh
+                    : rshift_round(row[i], -sh);
+            continue;
+        }
         const uint16_t* row = W->embed + (size_t)toks[t] * H;
         for (int i = 0; i < H; i++) {
             uint32_t bits = (uint32_t)row[i] << 16;
@@ -317,18 +391,23 @@ static void embed_rows(Weights* W, const int* toks, int n, int64_t* x) {
 /* ---------- matmul backends: Y[rows][out] = rshift_round(X @ W^T, fw) ---------- */
 enum { K_AUTO, K_HAND, K_DNNL, K_SCALAR };
 static int g_kernel = K_AUTO;
-static int g_dnnl_min_rows = 32;
+static int g_dnnl_min_rows = 8;
 
 __attribute__((optimize("O2", "no-tree-vectorize")))
 static void lin_scalar(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
     #pragma omp parallel for schedule(static)
     for (int n = 0; n < m->out; n++) {
-        const int16_t* wrow = m->w + (size_t)n * m->in;
         for (int r = 0; r < rows; r++) {
             const int64_t* x = X + (size_t)r * m->in;
             __int128 acc = 0;
-            for (int k = 0; k < m->in; k++) acc += (__int128)x[k] * wrow[k];
-            Y[(size_t)r * m->out + n] = rshift_round((int64_t)acc, m->fw);
+            if (m->w8) {
+                const int8_t* wrow = m->w8 + (size_t)n * m->in;
+                for (int k = 0; k < m->in; k++) acc += (__int128)x[k] * wrow[k];
+            } else {
+                const int16_t* wrow = m->w + (size_t)n * m->in;
+                for (int k = 0; k < m->in; k++) acc += (__int128)x[k] * wrow[k];
+            }
+            Y[(size_t)r * m->out + n] = rshift_round((int64_t)acc, mat_fw(m, n));
         }
     }
 }
@@ -337,7 +416,7 @@ static void lin_scalar(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
 static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
     int K = m->in, N = m->out;
     int16_t* ch = xmalloc((size_t)rows * 3 * K * 2);
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) if(rows > 4)
     for (int r = 0; r < rows; r++)
         for (int k = 0; k < K; k++) {
             int64_t x = X[(size_t)r * K + k];
@@ -351,7 +430,8 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
         }
     #pragma omp parallel for schedule(static)
     for (int n = 0; n < N; n++) {
-        const int16_t* wrow = m->w + (size_t)n * K;
+        const int16_t* wrow = m->w ? m->w + (size_t)n * K : NULL;
+        const int8_t* wrow8 = m->w8 ? m->w8 + (size_t)n * K : NULL;
         for (int r0 = 0; r0 < rows; r0 += 4) {
             int mb = rows - r0 < 4 ? rows - r0 : 4;
             int64_t acc64[4][3] = {{0}};
@@ -360,7 +440,15 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
                 __m512i a32[4][3];
                 for (int b = 0; b < mb; b++) for (int c = 0; c < 3; c++) a32[b][c] = _mm512_setzero_si512();
                 for (int k = kb; k < kend; k += 32) {
-                    __m512i w = _mm512_loadu_si512(wrow + k);
+                    /* int8 tier: sign-extend 32 weight bytes to the
+                     * int16 lanes vpdpwssd wants; weight bytes read
+                     * from RAM halve, widening is 1 instr per 32 MACs
+                     * per chunk-row pair. Overflow bound only tightens
+                     * (|w|<=127 << 32767), same flush cadence. */
+                    __m512i w = wrow8
+                        ? _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                              (const __m256i*)(wrow8 + k)))
+                        : _mm512_loadu_si512(wrow + k);
                     for (int b = 0; b < mb; b++)
                         for (int c = 0; c < 3; c++)
                             a32[b][c] = _mm512_dpwssd_epi32(a32[b][c], w,
@@ -372,7 +460,70 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
             }
             for (int b = 0; b < mb; b++) {
                 int64_t acc = acc64[b][0] + (acc64[b][1] << 11) + (acc64[b][2] << 22);
-                Y[(size_t)(r0 + b) * N + n] = rshift_round(acc, m->fw);
+                Y[(size_t)(r0 + b) * N + n] = rshift_round(acc, mat_fw(m, n));
+            }
+        }
+    }
+    free(ch);
+}
+
+/* int8-native hand kernel: vpdpbusd (u8 x s8 -> s32). Activation
+ * split into its 4 LE byte planes (b3 biased +128, one correction
+ * -128*rowsum(w)<<24); weights are the int8 row itself. Per 64 k
+ * and row: 4 vpdpbusd + 256B chunk loads, vs widening path's
+ * 6 vpdpwssd + 384B chunk loads + 2 cvt. Overflow: one lane sums
+ * 4 products/iter, |prod| <= 255*127, K <= 4608 => 72 iters =>
+ * |lane| <= 72*4*255*127 = 9.3e6 << 2^31, no flush needed.
+ * Requires K % 64 == 0 (all model matrices) and |x| < 2^31
+ * (caller-checked, same as lin_hand). CIN_INT8_KERNEL=widen
+ * selects the widening path for A/B. */
+static int g_int8_widen = 0;
+static void lin_hand8(const int64_t* X, Mat* m, int64_t* Y, int rows) {
+    int K = m->in, N = m->out;
+    if (!m->wrowsum[0]) {
+        m->wrowsum[0] = xmalloc((size_t)N * 4);
+        #pragma omp parallel for schedule(static)
+        for (int n = 0; n < N; n++) {
+            int32_t ss = 0;
+            const int8_t* wrow = m->w8 + (size_t)n * K;
+            for (int k = 0; k < K; k++) ss += wrow[k];
+            m->wrowsum[0][n] = ss;
+        }
+    }
+    uint8_t* ch = xmalloc((size_t)rows * 4 * K);
+    #pragma omp parallel for schedule(static) if(rows > 4)
+    for (int r = 0; r < rows; r++)
+        for (int k = 0; k < K; k++) {
+            uint32_t u = (uint32_t)X[(size_t)r * K + k];
+            ch[((size_t)r * 4 + 0) * K + k] = u & 0xff;
+            ch[((size_t)r * 4 + 1) * K + k] = (u >> 8) & 0xff;
+            ch[((size_t)r * 4 + 2) * K + k] = (u >> 16) & 0xff;
+            ch[((size_t)r * 4 + 3) * K + k] = (u >> 24) ^ 0x80;
+        }
+    #pragma omp parallel for schedule(static)
+    for (int n = 0; n < N; n++) {
+        const int8_t* wrow = m->w8 + (size_t)n * K;
+        for (int r0 = 0; r0 < rows; r0 += 4) {
+            int mb = rows - r0 < 4 ? rows - r0 : 4;
+            __m512i a[4][4];
+            for (int b = 0; b < mb; b++)
+                for (int c = 0; c < 4; c++) a[b][c] = _mm512_setzero_si512();
+            for (int k = 0; k < K; k += 64) {
+                __m512i w = _mm512_loadu_si512(wrow + k);
+                for (int b = 0; b < mb; b++)
+                    for (int c = 0; c < 4; c++)
+                        a[b][c] = _mm512_dpbusd_epi32(a[b][c],
+                            _mm512_loadu_si512(
+                                &ch[((size_t)(r0 + b) * 4 + c) * K + k]), w);
+            }
+            for (int b = 0; b < mb; b++) {
+                __int128 acc = 0;
+                for (int c = 0; c < 4; c++)
+                    acc += (__int128)_mm512_reduce_add_epi32(a[b][c])
+                           << (8 * c);
+                acc -= (__int128)128 * m->wrowsum[0][n] << 24;
+                Y[(size_t)(r0 + b) * N + n] =
+                    rshift_round((int64_t)acc, mat_fw(m, n));
             }
         }
     }
@@ -407,6 +558,7 @@ static int dnnl_init(void) {
     return 1;
 }
 static const int8_t* mat_plane(Weights* W, Mat* m, int j) {
+    if (m->w8) return m->w8; /* int8 tier: the weight IS the plane */
     if (m->plane[j]) return m->plane[j];
     const char* pdir = getenv("CIN_PLANE_DIR");
     char dir[1200];
@@ -442,8 +594,8 @@ static const int8_t* mat_plane(Weights* W, Mat* m, int j) {
     m->plane[j] = p;
     return p;
 }
-static DnnlPrim* dnnl_get_prim(Weights* W, Mat* m, int j, int rows, int src_signed) {
-    char key[96]; snprintf(key, sizeof key, "%s|%d|%d|%d", m->name, j, rows, src_signed);
+static DnnlPrim* dnnl_get_prim(Weights* W, Mat* m, int j, int rows) {
+    char key[96]; snprintf(key, sizeof key, "%s|%d|%d", m->name, j, rows);
     for (DnnlPrim* p = g_prims; p; p = p->next)
         if (!strcmp(p->key, key)) return p;
     const int8_t* plane = mat_plane(W, m, j);
@@ -452,9 +604,14 @@ static DnnlPrim* dnnl_get_prim(Weights* W, Mat* m, int j, int rows, int src_sign
     dnnl_dims_t sdims = {rows, m->in}, wdims = {m->in, m->out}, ddims = {rows, m->out};
     dnnl_dims_t sstr = {m->in, 1}, wstr = {1, m->in}, dstr = {m->out, 1};
     if (dnnl_memory_desc_create_with_strides(&sd, 2, sdims,
-            src_signed ? dnnl_s8 : dnnl_u8, sstr) != dnnl_success) return NULL;
-    if (dnnl_memory_desc_create_with_strides(&wd, 2, wdims, dnnl_s8, wstr) != dnnl_success) return NULL;
-    if (dnnl_memory_desc_create_with_strides(&dd, 2, ddims, dnnl_s32, dstr) != dnnl_success) return NULL;
+            dnnl_u8, sstr) != dnnl_success) return NULL;
+    if (dnnl_memory_desc_create_with_strides(&wd, 2, wdims, dnnl_s8, wstr) != dnnl_success) {
+        dnnl_memory_desc_destroy(sd); return NULL;
+    }
+    if (dnnl_memory_desc_create_with_strides(&dd, 2, ddims, dnnl_s32, dstr) != dnnl_success) {
+        dnnl_memory_desc_destroy(sd); dnnl_memory_desc_destroy(wd);
+        return NULL;
+    }
     dnnl_primitive_desc_t pd;
     dnnl_status_t rc = dnnl_matmul_primitive_desc_create(&pd, g_eng, sd, wd, NULL, dd, NULL);
     dnnl_memory_desc_destroy(sd); dnnl_memory_desc_destroy(wd); dnnl_memory_desc_destroy(dd);
@@ -462,6 +619,7 @@ static DnnlPrim* dnnl_get_prim(Weights* W, Mat* m, int j, int rows, int src_sign
     DnnlPrim* p = xcalloc(1, sizeof *p);
     snprintf(p->key, sizeof p->key, "%s", key);
     const_dnnl_memory_desc_t wdesc = dnnl_primitive_desc_query_md(pd, dnnl_query_weights_md, 0);
+    if (!wdesc) { dnnl_primitive_desc_destroy(pd); free(p); return NULL; }
     if (dnnl_memory_create(&p->wmem, wdesc, g_eng, (void*)plane) != dnnl_success ||
         dnnl_primitive_create(&p->prim, pd) != dnnl_success) {
         dnnl_primitive_desc_destroy(pd); free(p); return NULL;
@@ -484,40 +642,74 @@ static int lin_dnnl(Weights* W, const int64_t* X, Mat* m, int64_t* Y, int rows) 
         for (int k = 0; k < K; k++) {
             uint32_t u = (uint32_t)X[(size_t)r * K + k];
             xp[0][(size_t)r*K+k] = u & 0xff; xp[1][(size_t)r*K+k] = (u >> 8) & 0xff;
-            xp[2][(size_t)r*K+k] = (u >> 16) & 0xff; xp[3][(size_t)r*K+k] = u >> 24;
+            xp[2][(size_t)r*K+k] = (u >> 16) & 0xff; xp[3][(size_t)r*K+k] = (u >> 24) ^ 0x80; /* b3+128 */
             rs[0] += u & 0xff; rs[1] += (u >> 8) & 0xff;
-            rs[2] += (u >> 16) & 0xff; rs[3] += (int8_t)(u >> 24);
+            rs[2] += (u >> 16) & 0xff; rs[3] += (u >> 24) ^ 0x80;
         }
         memcpy(rowsum + (size_t)r * 4, rs, sizeof rs);
     }
     int ok = 1;
-    for (int i = 0; i < 4 && ok; i++) for (int j = 0; j < 2 && ok; j++) {
-        DnnlPrim* p = dnnl_get_prim(W, m, j, rows, i == 3);
+    int nw = m->w8 ? 1 : 2; /* weight planes: int8 tier needs half */
+    for (int i = 0; i < 4 && ok; i++) for (int j = 0; j < nw && ok; j++) {
+        DnnlPrim* p = dnnl_get_prim(W, m, j, rows);
         if (!p) { ok = 0; break; }
         dnnl_memory_desc_t sd, dd;
         dnnl_dims_t sdims = {rows, K}, ddims = {rows, N};
         dnnl_dims_t sstr = {K, 1}, dstr = {N, 1};
-        dnnl_memory_desc_create_with_strides(&sd, 2, sdims, i == 3 ? dnnl_s8 : dnnl_u8, sstr);
-        dnnl_memory_desc_create_with_strides(&dd, 2, ddims, dnnl_s32, dstr);
-        dnnl_memory_t smem, dmem;
-        dnnl_memory_create(&smem, sd, g_eng, xp[i]);
-        dnnl_memory_create(&dmem, dd, g_eng, dst[i][j]);
-        dnnl_exec_arg_t args[3] = {{DNNL_ARG_SRC, smem}, {DNNL_ARG_WEIGHTS, p->wmem}, {DNNL_ARG_DST, dmem}};
-        if (dnnl_primitive_execute(p->prim, g_strm, 3, args) != dnnl_success) ok = 0;
-        dnnl_stream_wait(g_strm);
-        dnnl_memory_destroy(smem); dnnl_memory_destroy(dmem);
-        dnnl_memory_desc_destroy(sd); dnnl_memory_desc_destroy(dd);
+        /* S-fix #11: every oneDNN return checked; any failure
+         * falls back to the hand kernel, never UB. */
+        sd = NULL; dd = NULL;
+        dnnl_memory_t smem = NULL, dmem = NULL;
+        if (dnnl_memory_desc_create_with_strides(&sd, 2, sdims,
+                dnnl_u8, sstr) != dnnl_success) ok = 0;
+        if (ok && dnnl_memory_desc_create_with_strides(&dd, 2, ddims,
+                dnnl_s32, dstr) != dnnl_success) ok = 0;
+        if (ok && dnnl_memory_create(&smem, sd, g_eng, xp[i])
+                != dnnl_success) ok = 0;
+        if (ok && dnnl_memory_create(&dmem, dd, g_eng, dst[i][j])
+                != dnnl_success) ok = 0;
+        if (ok) {
+            dnnl_exec_arg_t args[3] = {{DNNL_ARG_SRC, smem},
+                {DNNL_ARG_WEIGHTS, p->wmem}, {DNNL_ARG_DST, dmem}};
+            if (dnnl_primitive_execute(p->prim, g_strm, 3, args)
+                    != dnnl_success) ok = 0;
+            if (dnnl_stream_wait(g_strm) != dnnl_success) ok = 0;
+        }
+        if (smem) dnnl_memory_destroy(smem);
+        if (dmem) dnnl_memory_destroy(dmem);
+        if (sd) dnnl_memory_desc_destroy(sd);
+        if (dd) dnnl_memory_desc_destroy(dd);
     }
     if (ok) {
+        for (int j = 0; j < nw; j++) if (!m->wrowsum[j]) {
+            const int8_t* plane = mat_plane(W, m, j);
+            m->wrowsum[j] = xmalloc((size_t)N * 4);
+            #pragma omp parallel for schedule(static)
+            for (int n = 0; n < N; n++) {
+                int32_t ssum = 0;
+                const int8_t* prow = plane + (size_t)n * K;
+                for (int k = 0; k < K; k++) ssum += prow[k];
+                m->wrowsum[j][n] = ssum;
+            }
+        }
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < rows; r++)
             for (int n = 0; n < N; n++) {
                 __int128 acc = 0;
-                for (int i = 0; i < 4; i++) {
-                    acc += (__int128)(dst[i][0][(size_t)r*N+n] + 128 * rowsum[(size_t)r*4+i]) << (8*i);
-                    acc += (__int128)dst[i][1][(size_t)r*N+n] << (8*i+8);
+                if (m->w8) {
+                    for (int i = 0; i < 4; i++)
+                        acc += (__int128)dst[i][0][(size_t)r*N+n] << (8*i);
+                    /* b3 fed biased u3=b3+128: remove 128*sum_k w */
+                    acc -= (__int128)128 * m->wrowsum[0][n] << 24;
+                } else {
+                    for (int i = 0; i < 4; i++) {
+                        acc += (__int128)(dst[i][0][(size_t)r*N+n] + 128 * rowsum[(size_t)r*4+i]) << (8*i);
+                        acc += (__int128)dst[i][1][(size_t)r*N+n] << (8*i+8);
+                    }
+                    acc -= (__int128)(128 * (int64_t)m->wrowsum[0][n] + 16384LL * K) << 24;
+                    acc -= (__int128)128 * m->wrowsum[1][n] << 32;
                 }
-                Y[(size_t)r * N + n] = rshift_round((int64_t)acc, m->fw);
+                Y[(size_t)r * N + n] = rshift_round((int64_t)acc, mat_fw(m, n));
             }
     }
     for (int i = 0; i < 4; i++) { free(xp[i]); free(dst[i][0]); free(dst[i][1]); }
@@ -543,6 +735,10 @@ static void lin(Weights* W, const int64_t* X, Mat* m, int64_t* Y, int rows) {
             fprintf(stderr, "shard_c: dnnl unavailable for %s rows=%d, hand fallback\n", m->name, rows);
     }
 #endif
+    if (m->w8 && !g_int8_widen && m->in % 64 == 0) {
+        lin_hand8(X, m, Y, rows);
+        return;
+    }
     lin_hand(X, m, Y, rows);
 }
 
@@ -625,6 +821,33 @@ static int64_t dot32(const int32_t* a, const int32_t* b, int n) {
     return _mm512_reduce_add_epi64(acc);
 }
 
+/* av[d] = rshift_round(sum_t p[t]*v_t[d], FA); v_t via callback-free
+ * pointer array. acc int64 bound: npos<=512, p<=65537, |v|<2^31
+ * => |acc| <= 7.2e16 < 2^63. */
+static void att_pv(const int32_t* p32, const int32_t** vptrs, int npos, int64_t* av) {
+    __m512i acc[HD / 8];
+    for (int i = 0; i < HD / 8; i++) acc[i] = _mm512_setzero_si512();
+    for (int t = 0; t < npos; t++) {
+        __m512i pv = _mm512_set1_epi32(p32[t]);
+        const int32_t* v = vptrs[t];
+        for (int c = 0; c < HD / 16; c++) {
+            __m512i vv = _mm512_loadu_si512(v + c * 16);
+            acc[2*c] = _mm512_add_epi64(acc[2*c], _mm512_mul_epi32(pv, vv));
+            acc[2*c+1] = _mm512_add_epi64(acc[2*c+1],
+                _mm512_mul_epi32(pv, _mm512_srli_epi64(vv, 32)));
+        }
+    }
+    int64_t tmp[HD];
+    /* acc[2c] holds even d=16c+2j, acc[2c+1] odd d=16c+2j+1 */
+    for (int c = 0; c < HD / 16; c++) {
+        int64_t ev[8], od[8];
+        _mm512_storeu_si512(ev, acc[2*c]);
+        _mm512_storeu_si512(od, acc[2*c+1]);
+        for (int j = 0; j < 8; j++) { tmp[c*16+2*j] = ev[j]; tmp[c*16+2*j+1] = od[j]; }
+    }
+    for (int d = 0; d < HD; d++) av[d] = rshift_round(tmp[d], FA);
+}
+
 /* ---------- forward ---------- */
 typedef struct { Seq* seq; int pos; } Row;
 /* x: (nrows,H) residual in/out. use_kv: rows carry seq+pos, K/V appended
@@ -670,13 +893,30 @@ static void forward_layers(Weights* W, int a, int b, Row* rows, int nrows,
                 }
             }
         }
-        /* attention */
+        /* attention. Block mode: convert K/V to int32 when they fit
+         * (checked) so scores/p.v use the SIMD paths; scalar int64
+         * fallback otherwise. KV mode K/V are int32 in cache. */
+        int32_t* k32buf = NULL; int32_t* v32buf = NULL;
+        if (!use_kv) {
+            int fits = 1;
+            for (size_t i = 0; i < (size_t)nrows * NKV * HD; i++)
+                if (kk[i] >= (1LL<<31) || kk[i] < -(1LL<<31) ||
+                    v[i] >= (1LL<<31) || v[i] < -(1LL<<31)) { fits = 0; break; }
+            if (fits) {
+                k32buf = xmalloc((size_t)nrows * NKV * HD * 4);
+                v32buf = xmalloc((size_t)nrows * NKV * HD * 4);
+                for (size_t i = 0; i < (size_t)nrows * NKV * HD; i++) {
+                    k32buf[i] = (int32_t)kk[i]; v32buf[i] = (int32_t)v[i];
+                }
+            }
+        }
         #pragma omp parallel
         {
             int64_t* scores = xmalloc(MAX_POS * 8);
             int64_t* p = xmalloc(MAX_POS * 8);
             int32_t* q32 = xmalloc(HD * 4);
             int32_t* p32 = xmalloc(MAX_POS * 4);
+            const int32_t** vptrs = xmalloc(MAX_POS * sizeof(int32_t*));
             #pragma omp for schedule(static)
             for (int r = 0; r < nrows; r++) {
                 int npos = pos[r] + 1;
@@ -690,12 +930,18 @@ static void forward_layers(Weights* W, int a, int b, Row* rows, int nrows,
                     }
                     for (int t = 0; t < npos; t++) {
                         int64_t acc;
+                        const int32_t* kd32 = NULL;
                         if (use_kv) {
-                            Seq* s = rows[r].seq;
-                            const int32_t* kd = kv_ptr(s->table[t / KV_BLOCK_POS], 0, li - a, t) + kvh * HD;
-                            if (qfits) acc = dot32(q32, kd, HD);
-                            else { acc = 0; for (int d = 0; d < HD; d++) acc += qv[d] * kd[d]; }
-                        } else {
+                            Seq* sq = rows[r].seq;
+                            kd32 = kv_ptr(sq->table[t / KV_BLOCK_POS], 0, li - a, t) + kvh * HD;
+                            vptrs[t] = kv_ptr(sq->table[t / KV_BLOCK_POS], 1, li - a, t) + kvh * HD;
+                        } else if (k32buf) {
+                            kd32 = k32buf + ((size_t)t * NKV + kvh) * HD;
+                            vptrs[t] = v32buf + ((size_t)t * NKV + kvh) * HD;
+                        }
+                        if (kd32 && qfits) acc = dot32(q32, kd32, HD);
+                        else if (kd32) { acc = 0; for (int d = 0; d < HD; d++) acc += qv[d] * kd32[d]; }
+                        else {
                             const int64_t* kd = kk + ((size_t)t * NKV + kvh) * HD;
                             acc = 0; for (int d = 0; d < HD; d++) acc += qv[d] * kd[d];
                         }
@@ -703,25 +949,23 @@ static void forward_layers(Weights* W, int a, int b, Row* rows, int nrows,
                         scores[t] = rshift_round(sc * 46341, 19);
                     }
                     softmax_int(scores, npos, p);
-                    for (int t = 0; t < npos; t++) p32[t] = (int32_t)p[t];
                     int64_t* av = att + ((size_t)r * NQ + hd) * HD;
-                    for (int d = 0; d < HD; d++) {
-                        __int128 acc = 0;
-                        if (use_kv) {
-                            Seq* s = rows[r].seq;
-                            for (int t = 0; t < npos; t++)
-                                acc += (__int128)p[t] *
-                                       kv_ptr(s->table[t / KV_BLOCK_POS], 1, li - a, t)[kvh * HD + d];
-                        } else {
+                    if (use_kv || k32buf) {
+                        for (int t = 0; t < npos; t++) p32[t] = (int32_t)p[t];
+                        att_pv(p32, vptrs, npos, av);
+                    } else {
+                        for (int d = 0; d < HD; d++) {
+                            __int128 acc = 0;
                             for (int t = 0; t < npos; t++)
                                 acc += (__int128)p[t] * v[((size_t)t * NKV + kvh) * HD + d];
+                            av[d] = rshift_round((int64_t)acc, FA);
                         }
-                        av[d] = rshift_round((int64_t)acc, FA);
                     }
                 }
             }
-            free(scores); free(p); free(q32); free(p32);
+            free(scores); free(p); free(q32); free(p32); free(vptrs);
         }
+        free(k32buf); free(v32buf);
         lin(W, att, &W->layer[li][3], tmp, nrows);
         for (size_t i = 0; i < (size_t)nrows * H; i++) x[i] += tmp[i];
         rmsnorm_int(x, W->ln2[li], W->ln2_fw[li], h, nrows);
@@ -759,11 +1003,19 @@ static int argmax_i64(const int64_t* v, int n) {
 
 /* ---------- interface codec (iface_encode/decode) ---------- */
 static const int EXACT_DIMS[8] = {288, 614, 1312, 745, 25, 1491, 323, 267};
+/* S-fix #9: network-supplied bits/T/exponent are validated.
+ * Wire bits are {8,12,32} (12 stored in int16); 16 accepted for
+ * symmetry. Anything else is rejected, never shifted by. */
+static int iface_bits_ok(int bits) {
+    return bits == 8 || bits == 12 || bits == 16 || bits == 32;
+}
 static int iface_bytes_per_token(int bits) {
+    if (!iface_bits_ok(bits)) return -1;
     if (bits == 32) return H * 4;
     return 1 + 8 * 4 + (H - 8) * (bits == 8 ? 1 : 2);
 }
 static uint8_t* iface_encode(const int64_t* x, int T, int bits, size_t* out_len) {
+    if (!iface_bits_ok(bits) || T < 1 || T > 8192) return NULL;
     size_t n = (size_t)iface_bytes_per_token(bits) * T;
     uint8_t* buf = xmalloc(n); *out_len = n;
     if (bits == 32) {
@@ -784,7 +1036,10 @@ static uint8_t* iface_encode(const int64_t* x, int T, int bits, size_t* out_len)
             if (av > mx) mx = av;
         }
         int e = 0;
-        while ((int64_t)qmax << e < mx) e++; /* ceil(log2(mx/qmax)), exact */
+        while ((int64_t)qmax << e < mx) {
+            e++; /* ceil(log2(mx/qmax)), exact */
+            if (e > 31 - (bits - 1)) { free(buf); return NULL; }
+        }
         e_out[t] = (uint8_t)e;
         for (int i = 0; i < 8; i++)
             exact_out[(size_t)t * 8 + i] = (int32_t)x[(size_t)t*H + EXACT_DIMS[i]];
@@ -799,6 +1054,22 @@ static uint8_t* iface_encode(const int64_t* x, int T, int bits, size_t* out_len)
     return buf;
 }
 static int64_t* iface_decode(const uint8_t* buf, int T, int bits) {
+    if (!buf || !iface_bits_ok(bits) || T < 1 || T > 8192)
+        return NULL;
+    if (bits != 32) {
+        /* exponent byte is attacker-controlled: qv<<e must stay
+         * in int32 residual range (e <= 31-(bits-1)); 12-bit
+         * values must fit their declared width. */
+        int e_max = 31 - (bits - 1);
+        for (int t = 0; t < T; t++)
+            if (buf[t] > e_max) return NULL;
+        if (bits == 12) {
+            const int16_t* q_in = (const int16_t*)
+                (buf + T + (size_t)T * 8 * 4);
+            for (size_t i = 0; i < (size_t)T * (H - 8); i++)
+                if (q_in[i] < -2047 || q_in[i] > 2047) return NULL;
+        }
+    }
     int64_t* x = xmalloc((size_t)T * H * 8);
     if (bits == 32) {
         const int32_t* in = (const int32_t*)buf;
@@ -824,6 +1095,188 @@ static int64_t* iface_decode(const uint8_t* buf, int T, int bits) {
     return x;
 }
 
+/* ---------- ALC1 wire compression (mirror cin/shard.py) ----------
+ * Byte-plane split + brotli per plane, lossless, transport-only.
+ * Frame: "ALC1" | mode u8 | raw_len u32le | section lens u32le...
+ * Encoder policy matches Python: bits32 T==1 mode2 (planes),
+ * T>1 mode4 (planes of transpose); bits8/12 mode5 (sections).
+ * Decoder validates magic/mode/raw_len/section sum and caps every
+ * decompressed section at its exact expected size (bomb guard).
+ * Needs CIN_HAVE_BROTLI (shard_c target); the dependency-free
+ * shard_c_nodnnl miner build rejects --comp explicitly. */
+#ifdef CIN_HAVE_BROTLI
+static uint8_t* brotli_comp(const uint8_t* in, size_t n, size_t* out_n) {
+    size_t cap = BrotliEncoderMaxCompressedSize(n);
+    uint8_t* out = xmalloc(cap ? cap : 1);
+    size_t len = cap;
+    if (!BrotliEncoderCompress(5, 22, BROTLI_MODE_GENERIC, n, in,
+                               &len, out)) { free(out); return NULL; }
+    *out_n = len;
+    return out;
+}
+static int brotli_decomp_capped(const uint8_t* in, size_t n,
+                                uint8_t* out, size_t expected) {
+    size_t len = expected;
+    return BrotliDecoderDecompress(n, in, &len, out)
+           == BROTLI_DECODER_RESULT_SUCCESS && len == expected;
+}
+/* planes of an int32 array (count elems) -> 4 compressed sections */
+static int planes_comp(const int32_t* a, size_t count,
+                       uint8_t** parts, size_t* lens) {
+    uint8_t* plane = xmalloc(count ? count : 1);
+    for (int i = 0; i < 4; i++) {
+        for (size_t j = 0; j < count; j++)
+            plane[j] = ((uint32_t)a[j] >> (8 * i)) & 0xff;
+        parts[i] = brotli_comp(plane, count, &lens[i]);
+        if (!parts[i]) { free(plane); return 0; }
+    }
+    free(plane);
+    return 1;
+}
+static uint8_t* comp_encode(const int64_t* x, int T, int bits,
+                            size_t* out_len) {
+    size_t raw_len = (size_t)iface_bytes_per_token(bits) * T;
+    uint8_t* parts[6]; size_t lens[6]; int nsec, mode;
+    if (bits == 32) {
+        mode = T == 1 ? 2 : 4; nsec = 4;
+        int32_t* a = xmalloc((size_t)T * H * 4);
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < H; i++)
+                a[mode == 2 ? (size_t)t * H + i : (size_t)i * T + t] =
+                    (int32_t)x[(size_t)t * H + i];
+        int ok = planes_comp(a, (size_t)T * H, parts, lens);
+        free(a);
+        if (!ok) return NULL;
+    } else {
+        mode = 5; nsec = 6;
+        size_t len; uint8_t* raw = iface_encode(x, T, bits, &len);
+        if (!raw) return NULL;
+        parts[0] = brotli_comp(raw, T, &lens[0]);
+        int32_t* exact = xmalloc((size_t)T * 8 * 4);
+        memcpy(exact, raw + T, (size_t)T * 8 * 4);
+        int ok = parts[0] && planes_comp(exact, (size_t)T * 8,
+                                         parts + 1, lens + 1);
+        free(exact);
+        parts[5] = ok ? brotli_comp(raw + T + (size_t)T * 32,
+                                    raw_len - T - (size_t)T * 32,
+                                    &lens[5]) : NULL;
+        free(raw);
+        if (!parts[5]) return NULL;
+    }
+    size_t total = 9 + 4 * (size_t)nsec;
+    for (int i = 0; i < nsec; i++) total += lens[i];
+    if (total >= raw_len + 9 + 4) { /* fall back to raw frame */
+        for (int i = 0; i < nsec; i++) free(parts[i]);
+        uint8_t* raw = iface_encode(x, T, bits, &raw_len);
+        if (!raw) return NULL;
+        uint8_t* buf = xmalloc(13 + raw_len);
+        memcpy(buf, "ALC1", 4); buf[4] = 0;
+        memcpy(buf + 5, &(uint32_t){(uint32_t)raw_len}, 4);
+        memcpy(buf + 9, &(uint32_t){(uint32_t)raw_len}, 4);
+        memcpy(buf + 13, raw, raw_len);
+        free(raw); *out_len = 13 + raw_len;
+        return buf;
+    }
+    uint8_t* buf = xmalloc(total);
+    memcpy(buf, "ALC1", 4); buf[4] = (uint8_t)mode;
+    memcpy(buf + 5, &(uint32_t){(uint32_t)raw_len}, 4);
+    size_t off = 9;
+    for (int i = 0; i < nsec; i++) {
+        memcpy(buf + off, &(uint32_t){(uint32_t)lens[i]}, 4); off += 4;
+    }
+    for (int i = 0; i < nsec; i++) {
+        memcpy(buf + off, parts[i], lens[i]); off += lens[i];
+        free(parts[i]);
+    }
+    *out_len = total;
+    return buf;
+}
+/* compressed frame -> residual x (T,H) int64, or NULL if invalid */
+static int64_t* comp_decode(const uint8_t* buf, size_t len, int T,
+                            int bits) {
+    if (len < 9 || memcmp(buf, "ALC1", 4)) return NULL;
+    if (!iface_bits_ok(bits) || bits == 16 || T < 1 || T > 8192)
+        return NULL;
+    int mode = buf[4];
+    if (mode > 5) return NULL;
+    uint32_t raw_len; memcpy(&raw_len, buf + 5, 4);
+    if (raw_len != (uint32_t)iface_bytes_per_token(bits) * (uint32_t)T)
+        return NULL;
+    if (mode >= 2 && mode <= 4 && bits != 32) return NULL;
+    if (mode == 5 && bits == 32) return NULL;
+    int nsec = mode <= 1 ? 1 : mode == 5 ? 6 : 4;
+    if (len < 9 + 4 * (size_t)nsec) return NULL;
+    if (len > raw_len + 9 + 4 * (size_t)nsec) return NULL;
+    size_t lens[6], sum = 9 + 4 * (size_t)nsec;
+    for (int i = 0; i < nsec; i++) {
+        uint32_t v; memcpy(&v, buf + 9 + 4 * i, 4);
+        lens[i] = v; sum += v;
+    }
+    if (sum != len) return NULL;
+    const uint8_t* parts[6];
+    size_t off = 9 + 4 * (size_t)nsec;
+    for (int i = 0; i < nsec; i++) { parts[i] = buf + off; off += lens[i]; }
+    if (mode == 0) return iface_decode(parts[0], T, bits);
+    if (mode == 1) {
+        uint8_t* raw = xmalloc(raw_len);
+        int ok = brotli_decomp_capped(parts[0], lens[0], raw, raw_len);
+        int64_t* x = ok ? iface_decode(raw, T, bits) : NULL;
+        free(raw);
+        return x;
+    }
+    if (mode >= 2 && mode <= 4) {
+        size_t count = (size_t)T * H;
+        uint8_t* planes = xmalloc(count * 4);
+        for (int i = 0; i < 4; i++)
+            if (!brotli_decomp_capped(parts[i], lens[i],
+                                      planes + i * count, count)) {
+                free(planes); return NULL;
+            }
+        int64_t* x = xmalloc(count * 8);
+        for (size_t j = 0; j < count; j++) {
+            uint32_t u = planes[j] | (planes[count + j] << 8)
+                       | ((uint32_t)planes[2 * count + j] << 16)
+                       | ((uint32_t)planes[3 * count + j] << 24);
+            int64_t v = (int32_t)u;
+            if (mode == 4) x[(j % T) * H + j / T] = v;
+            else x[j] = v;
+        }
+        free(planes);
+        if (mode == 3) { /* xor-delta over tokens */
+            for (int t = 1; t < T; t++)
+                for (int i = 0; i < H; i++)
+                    x[(size_t)t * H + i] = (int32_t)(
+                        (uint32_t)x[(size_t)t * H + i]
+                        ^ (uint32_t)x[(size_t)(t - 1) * H + i]);
+        }
+        return x;
+    }
+    /* mode 5: rebuild canonical iface payload */
+    uint8_t* raw = xmalloc(raw_len);
+    int ok = brotli_decomp_capped(parts[0], lens[0], raw, T);
+    size_t ec = (size_t)T * 8;
+    uint8_t* planes = xmalloc(ec * 4);
+    for (int i = 0; ok && i < 4; i++)
+        ok = brotli_decomp_capped(parts[1 + i], lens[1 + i],
+                                  planes + i * ec, ec);
+    if (ok) {
+        for (size_t j = 0; j < ec; j++) {
+            uint32_t u = planes[j] | (planes[ec + j] << 8)
+                       | ((uint32_t)planes[2 * ec + j] << 16)
+                       | ((uint32_t)planes[3 * ec + j] << 24);
+            memcpy(raw + T + j * 4, &u, 4);
+        }
+        ok = brotli_decomp_capped(parts[5], lens[5],
+                                  raw + T + (size_t)T * 32,
+                                  raw_len - T - (size_t)T * 32);
+    }
+    free(planes);
+    int64_t* x = ok ? iface_decode(raw, T, bits) : NULL;
+    free(raw);
+    return x;
+}
+#endif /* CIN_HAVE_BROTLI */
+
 /* ---------- CLI ---------- */
 static const char* arg_val(int argc, char** argv, const char* name) {
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], name)) return argv[i+1];
@@ -834,12 +1287,27 @@ static int arg_flag(int argc, char** argv, const char* name) {
     return 0;
 }
 static int parse_csv_ints(const char* s, int** out) {
+    /* S-fix #10: endptr must advance; values bounded; count
+     * capped. Malformed input dies, never loops/OOMs. */
+    if (!s || !*s) die("empty csv");
     int cap = 16, n = 0; int* a = xmalloc(cap * 4);
     const char* p = s;
     while (*p) {
+        if (n >= 8192) die("csv too long");
         if (n == cap) { cap *= 2; a = realloc(a, cap * 4); if (!a) die("oom"); }
-        char* end; a[n++] = strtol(p, &end, 10);
-        p = *end == ',' ? end + 1 : end;
+        char* end;
+        long v = strtol(p, &end, 10);
+        if (end == p) die("bad csv integer");
+        if (v < 0 || v > 1000000) die("csv value out of range");
+        a[n++] = (int)v;
+        if (*end == ',') {
+            p = end + 1;
+            if (!*p) die("trailing comma in csv");
+        } else if (*end == '\0') {
+            p = end;
+        } else {
+            die("bad csv separator");
+        }
     }
     *out = a; return n;
 }
@@ -857,10 +1325,12 @@ static int cmd_block(int argc, char** argv) {
     const char* output = arg_val(argc, argv, "--output");
     const char* logits_out = arg_val(argc, argv, "--logits-output");
     int head = arg_flag(argc, argv, "--head");
+    int comp = arg_flag(argc, argv, "--comp"); /* ALC1 wire frames */
     int bits = arg_val(argc, argv, "--bits") ? atoi(arg_val(argc, argv, "--bits")) : 32;
     if (!cache || !layers || (!tokens && !input)) die("block needs --cache --layers and --tokens or --input");
     int a, b;
     if (sscanf(layers, "%d:%d", &a, &b) != 2 || a < 0 || b > LAYERS || a > b) die("bad --layers");
+    if (!iface_bits_ok(bits)) die("bad --bits (want 8, 12, 16 or 32)");
     Weights W; weights_load(&W, cache, a, b, tokens != NULL, head);
     int64_t* x; int T;
     if (tokens) {
@@ -872,9 +1342,20 @@ static int cmd_block(int argc, char** argv) {
         const char* ts = arg_val(argc, argv, "--T");
         if (!ts) die("--input needs --T");
         T = atoi(ts);
+        if (T < 1 || T > 8192) die("bad --T");
         size_t len; uint8_t* buf = (uint8_t*)read_file(input, &len);
-        if (len != (size_t)iface_bytes_per_token(bits) * T) die("input size mismatch for --T/--bits");
-        x = iface_decode(buf, T, bits);
+        if (comp) {
+#ifdef CIN_HAVE_BROTLI
+            x = comp_decode(buf, len, T, bits);
+            if (!x) die("comp_decode rejected input frame");
+#else
+            die("--comp needs a brotli build (shard_c, not shard_c_nodnnl)");
+#endif
+        } else {
+            if (len != (size_t)iface_bytes_per_token(bits) * T) die("input size mismatch for --T/--bits");
+            x = iface_decode(buf, T, bits);
+            if (!x) die("iface_decode rejected input (bits/T/exponent)");
+        }
         free(buf);
     }
     double t0 = now_s();
@@ -893,7 +1374,18 @@ static int cmd_block(int argc, char** argv) {
         free(logits);
     } else {
         if (!output) die("block without --head needs --output");
-        size_t len; uint8_t* buf = iface_encode(x, T, bits, &len);
+        size_t len; uint8_t* buf;
+        if (comp) {
+#ifdef CIN_HAVE_BROTLI
+            buf = comp_encode(x, T, bits, &len);
+            if (!buf) die("comp_encode failed");
+#else
+            die("--comp needs a brotli build (shard_c, not shard_c_nodnnl)");
+#endif
+        } else {
+            buf = iface_encode(x, T, bits, &len);
+            if (!buf) die("iface_encode rejected (bits/T/range)");
+        }
         write_file(output, buf, len);
         free(buf);
     }
@@ -960,8 +1452,8 @@ static int cmd_gen(int argc, char** argv) {
             free(x); free(logits);
             if (step == 0) t_pre = now_s() - t0; else t_dec += now_s() - t0;
         }
-        fprintf(stderr, "{\"cmd\":\"gen\",\"no_kv\":1,\"prefill_sec\":%.4f,\"decode_sec\":%.4f,\"decode_steps\":%d}\n",
-                t_pre, t_dec, prompts[0].n_new > 0 ? prompts[0].n_new - 1 : 0);
+        fprintf(stderr, "{\"cmd\":\"gen\",\"no_kv\":1,\"prefill_sec\":%.4f,\"decode_sec\":%.4f,\"decode_steps\":%d,\"cpu_sec\":%.4f}\n",
+                t_pre, t_dec, prompts[0].n_new > 0 ? prompts[0].n_new - 1 : 0, cpu_s());
         return 0;
     }
 
@@ -1045,11 +1537,17 @@ static int cmd_gen(int argc, char** argv) {
         t_decode += now_s() - t0; decode_steps++; decode_rows += na;
     }
     fprintf(stderr, "{\"cmd\":\"gen\",\"seqs\":%d,\"max_batch\":%d,\"prefill_sec\":%.4f,"
-                    "\"decode_sec\":%.4f,\"decode_steps\":%d,\"decode_rows\":%d}\n",
-            nprompt, max_batch, t_prefill, t_decode, decode_steps, decode_rows);
+                    "\"decode_sec\":%.4f,\"decode_steps\":%d,\"decode_rows\":%d,\"cpu_sec\":%.4f}\n",
+            nprompt, max_batch, t_prefill, t_decode, decode_steps, decode_rows, cpu_s());
     return 0;
 }
 int main(int argc, char** argv) {
+    if (!getenv("OMP_WAIT_POLICY")) {
+        /* libgomp reads this at library init, before main: re-exec.
+         * Active spinning burns the whole cgroup CPU quota. */
+        setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        execv("/proc/self/exe", argv);
+    }
     const char* k = getenv("CIN_KERNEL");
     if (k) {
         if (!strcmp(k, "hand")) g_kernel = K_HAND;
@@ -1058,11 +1556,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(k, "auto")) g_kernel = K_AUTO;
         else die("bad CIN_KERNEL");
     }
+    const char* ik = getenv("CIN_INT8_KERNEL");
+    if (ik && !strcmp(ik, "widen")) g_int8_widen = 1;
     const char* mr = getenv("CIN_DNNL_MIN_ROWS");
     if (mr) g_dnnl_min_rows = atoi(mr);
     const char* th = arg_val(argc, argv, "--threads");
     if (!th) th = getenv("CIN_THREADS");
-    if (th) omp_set_num_threads(atoi(th));
+    omp_set_num_threads(th ? atoi(th) : 2);
     if (argc < 2) die("usage: shard_c block|gen ...");
     if (!strcmp(argv[1], "block")) return cmd_block(argc, argv);
     if (!strcmp(argv[1], "gen")) return cmd_gen(argc, argv);

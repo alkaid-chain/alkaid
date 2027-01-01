@@ -126,6 +126,38 @@ pub const TAX_PERMILLE: i64 = 0; // FLOP: no burn on fees; anti-wash via F* core
 pub const VALIDATOR_PERMILLE: i64 = 150;
 /// M4: minimum miner registration stake (micro-ACU).
 pub const MIN_MINER_STAKE: AcuBalance = AcuBalance::from_micro(10_000); // FLOP: fees 85% miner / 15% validator
+
+/// Audit economics (impl 4, HARD-METRICS 指标三; mirror of
+/// cin/audit_params.py -- keep in sync). Spot-check rate p and
+/// slash multiple m: audit cost = p*f (f=1), cheat EV/G =
+/// 1 - p*m at worst case k=1. Cost<1% with EV<0 needs m>100;
+/// at p=0.5% it needs m>200. Operating point m=500: cost 0.5%,
+/// EV=-1.5G. These are policy constants for bond sizing /
+/// gateway enforcement; no tx semantics change, nothing minted,
+/// redeemable untouched.
+pub const AUDIT_P_BPS: i64 = 50; // p = 0.5% per segment
+pub const SLASH_MULTIPLE: i64 = 500; // slash = m * segment gain
+/// Spot （活期） zero-stake ceiling: bond=0 => m=0 => cheat EV=+G
+/// at any p<1 (security ceiling, not fixable by audit rate).
+/// Unbonded miners may only take jobs whose gain share is at
+/// most this (anchored to MIN_MINER_STAKE); above it a bond of
+/// SLASH_MULTIPLE * segment gain is required.
+pub const SPOT_MAX_JOB_GAIN_MICRO: i64 = 10_000;
+/// Fraud-proof bounty: permille of the slash paid to the
+/// challenger (rest compensates buyer). Paid out of the slash,
+/// never minted (cin/fraud_proof.py).
+pub const BOUNTY_PERMILLE: i64 = 500;
+
+/// Bond required to realise slash multiple m for a segment gain.
+pub const fn required_bond_micro(gain_seg_micro: i64) -> i64 {
+    if gain_seg_micro <= 0 { 0 } else { SLASH_MULTIPLE * gain_seg_micro }
+}
+/// Slash on a proven cheat: m*G_seg capped at the locked bond.
+pub const fn slash_micro(bond_micro: i64, gain_seg_micro: i64) -> i64 {
+    let want = required_bond_micro(gain_seg_micro);
+    if bond_micro < want { if bond_micro < 0 { 0 } else { bond_micro } }
+    else { want }
+}
 /// M3: signature domain binds chain id + genesis domain + tx expiry.
 pub const CHAIN_ID: u64 = 25748;
 pub const GENESIS_DOMAIN: &[u8] = b"alkaid-testnet-genesis-2026-12-27";
@@ -761,13 +793,15 @@ impl State {
 
     /// Conservation check: issued = balances + stakes + burned.
     pub fn check_conservation(&self) -> bool {
-        let sum: AcuBalance = self.balances.values().copied().sum::<AcuBalance>()
-            + self.stakes.values().copied().sum::<AcuBalance>()
-            + self.escrows.values().map(|e| e.0).sum::<AcuBalance>()
-            + self.bonds.values().map(|b| b.2).sum::<AcuBalance>()
-            + self.sell_orders.values().map(|o| o.1).sum::<AcuBalance>()
-            + self.total_burned;
-        sum == self.total_issued
+        // S-fix #13: i128 accumulation -- crafted snapshot values
+        // near i64::MAX must not wrap/panic the conservation sum.
+        let sum: i128 = self.balances.values().map(|v| v.micro() as i128).sum::<i128>()
+            + self.stakes.values().map(|v| v.micro() as i128).sum::<i128>()
+            + self.escrows.values().map(|e| e.0.micro() as i128).sum::<i128>()
+            + self.bonds.values().map(|b| b.2.micro() as i128).sum::<i128>()
+            + self.sell_orders.values().map(|o| o.1.micro() as i128).sum::<i128>()
+            + self.total_burned.micro() as i128;
+        sum == self.total_issued.micro() as i128
     }
 }
 
@@ -1413,5 +1447,17 @@ mod tests {
         let ok = SignedTx::sign_with_expiry(&kp, 0, tx, 1000);
         c.state.apply_signed(&ok, &acct(9)).unwrap();
         assert_eq!(c.state.balance(&acct(2)), 100);
+    }
+
+    #[test]
+    fn audit_params_metric3() {
+        // p=0.5%, m=500: cost 0.5% < 1%, p*m=2.5 > 1 (EV=-1.5G)
+        assert!(AUDIT_P_BPS < 100);
+        assert!(AUDIT_P_BPS * SLASH_MULTIPLE > 10_000);
+        assert_eq!(required_bond_micro(100), 50_000);
+        assert_eq!(slash_micro(50_000, 100), 50_000);
+        assert_eq!(slash_micro(10_000, 100), 10_000); // capped at bond
+        assert_eq!(slash_micro(0, 100), 0); // spot: m=0 ceiling
+        assert_eq!(SPOT_MAX_JOB_GAIN_MICRO, MIN_MINER_STAKE.micro());
     }
 }

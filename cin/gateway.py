@@ -207,7 +207,12 @@ def _check_miner_session(miner_id, token):
         return None
     expected = _miner_token_hashes.get(m.owner) or _token_bindings.get(m.owner)
     if expected is None:
-        return "unknown owner (no token provisioned)" if _miner_token_hashes else None
+        # S-fix #7: legacy unbound miner is NOT let through by
+        # default (knowing miner_id must not suffice to poll/claim).
+        # Explicit dev opt-in only.
+        if os.environ.get("CIN_ALLOW_LEGACY_MINER") == "1":
+            return None
+        return "unknown owner (no token provisioned; legacy disabled)"
     if not token:
         return "miner token required"
     if not hmac.compare_digest(_thash(token), expected):
@@ -222,7 +227,12 @@ def _check_shard_session(miner_id, token):
         return None
     expected = _miner_token_hashes.get(m.owner) or _token_bindings.get(m.owner)
     if expected is None:
-        return "unknown owner (no token provisioned)" if _miner_token_hashes else None
+        # S-fix #7: legacy unbound miner is NOT let through by
+        # default (knowing miner_id must not suffice to poll/claim).
+        # Explicit dev opt-in only.
+        if os.environ.get("CIN_ALLOW_LEGACY_MINER") == "1":
+            return None
+        return "unknown owner (no token provisioned; legacy disabled)"
     if not token:
         return "miner token required"
     if not hmac.compare_digest(_thash(token), expected):
@@ -339,7 +349,6 @@ def stats():
             "fingerprints": sum(1 for t in net.tasks.values()
                                 if t.winner == m.id and t.fingerprint),
             "reputation": round(m.reputation, 3),
-            "balance": round(net.ledger.balance(m.owner), 4),
             "last_seen_s_ago": round(now - m.last_seen, 1)})
     s["miners"] = sorted(miners, key=lambda x: -x["completed"])
     s["tasks_abandoned"] = _abandoned
@@ -355,6 +364,16 @@ def stats():
     except Exception:
         pass
     return s
+
+def _server_audit_params(d):
+    """S-fix #1: audit rate/seed are server policy. A submitter may
+    only RAISE the rate (or audit_all); seed is never accepted."""
+    from .audit_params import P_AUDIT
+    try:
+        rate = float(d["audit_rate"]) if "audit_rate" in d else P_AUDIT
+    except (TypeError, ValueError):
+        rate = P_AUDIT
+    return max(P_AUDIT, min(1.0, rate))
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -566,7 +585,17 @@ class H(BaseHTTPRequestHandler):
                 man = ref.man
             elif os.environ.get("CIN_SHARD_SPEC_HASH"):
                 man = {"spec_hash": os.environ["CIN_SHARD_SPEC_HASH"]}
-            return self._json(200, _shard.spec_announcement(man))
+            spec = _shard.spec_announcement(man)
+            spec["jacobi"] = {
+                "window_env": "CIN_SHARD_JACOBI_WINDOW",
+                "submit_param": "jacobi_window (0=serial, "
+                                "default env or 0)",
+                "head_returns": "next_tokens = argmax at every "
+                                "position, hash-chain committed",
+                "recommended_window": 4,
+                "exact": "token-identical to serial greedy; "
+                         "locks accepted prefix + bonus per pass"}
+            return self._json(200, spec)
         if u.path == "/shard/poll":
             mid = q.get("miner_id", [""])[-1]
             err = _check_shard_session(mid,
@@ -577,6 +606,9 @@ class H(BaseHTTPRequestHandler):
             except KeyError:
                 return self._json(404, {"error": "unknown shard miner"})
         if u.path == "/shard/job":
+            user = self.headers.get("X-User", "")
+            err = _check_user(user) or _check_user_key(user, self.headers)
+            if err: return self._json(401, {"error": err})
             job = shard_book.jobs.get(q.get("id", [""])[-1])
             if job is None: return self._json(404, {"error": "unknown job"})
             return self._json(200, shard_book.public_job(job))
@@ -664,6 +696,10 @@ class H(BaseHTTPRequestHandler):
             try:
                 t = net.tasks.get(d["task_id"])
                 if t is not None and t.kind in ("probe", "calibration"):
+                    # S-fix #5: only an assigned miner may pass a probe.
+                    if d.get("miner_id") not in t.assignments:
+                        return self._json(403, {
+                            "error": "probe not assigned to this miner"})
                     elapsed = max(0.0, time.time() - t.assigned_at)
                     r = lease_book.record_probe_result(t.id, True, elapsed, answer=d.get("text", ""))
                     m = net.miners.get(d["miner_id"])
@@ -719,7 +755,11 @@ class H(BaseHTTPRequestHandler):
                 shard_book.register(
                     d["id"], d["owner"], d["ranges"],
                     d.get("embed", False), d.get("head", False),
-                    d.get("bond_contract_id"), d.get("endpoint"))
+                    d.get("bond_contract_id"), d.get("endpoint"),
+                    declared=d.get("profile"),
+                    jacobi=bool(d.get("jacobi", False)),
+                    comp=bool(d.get("comp", False)),
+                    bond_micro=int(d.get("bond_micro", 0) or 0))
             except (KeyError, ValueError) as e:
                 return self._json(400, {"error": str(e)})
             _persist()
@@ -736,7 +776,9 @@ class H(BaseHTTPRequestHandler):
                     d.get("next_token"), d.get("logits_hash"),
                     audit=bool(d.get("audit")),
                     claimed_input_hash=d.get("input_hash"),
-                    claimed_output_hash=d.get("output_hash"))
+                    claimed_output_hash=d.get("output_hash"),
+                    next_tokens=d.get("next_tokens"),
+                    output_comp=bool(d.get("output_comp", False)))
             except KeyError as e:
                 return self._json(404, {"error": str(e)})
             return self._json(200, r)
@@ -764,14 +806,27 @@ class H(BaseHTTPRequestHandler):
                         "error": "gateway has no tokenizer; send tokens"})
                 tokens = tok.encode(d.get("prompt", ""))
             try:
-                job = shard_book.submit(
-                    [int(t) for t in tokens],
-                    max(1, min(int(d.get("max_tokens", 8)), 32)),
-                    d.get("blocks", [[0, 8], [8, 16], [16, 24]]),
-                    bits=int(d.get("bits", 32)),
-                    audit_rate=float(d.get("audit_rate", 0.25)),
-                    audit_all=bool(d.get("audit_all", False)),
-                    seed=d.get("seed"))
+                if d.get("auto"):
+                    # Parallax two-stage profile scheduling
+                    job = shard_book.submit_auto(
+                        [int(t) for t in tokens],
+                        max(1, min(int(d.get("max_tokens", 8)), 32)),
+                        bits=int(d.get("bits", 32)),
+                        audit_rate=_server_audit_params(d),
+                        audit_all=bool(d.get("audit_all", False)),
+                        seed=None,
+                        slo_ms=d.get("slo_ms"),
+                        jacobi_window=d.get("jacobi_window"))
+                else:
+                    job = shard_book.submit(
+                        [int(t) for t in tokens],
+                        max(1, min(int(d.get("max_tokens", 8)), 32)),
+                        d.get("blocks", [[0, 8], [8, 16], [16, 24]]),
+                        bits=int(d.get("bits", 32)),
+                        audit_rate=_server_audit_params(d),
+                        audit_all=bool(d.get("audit_all", False)),
+                        seed=None,
+                        jacobi_window=d.get("jacobi_window"))
             except (ValueError, KeyError) as e:
                 return self._json(400, {"error": str(e)})
             if d.get("wait", True):
@@ -825,8 +880,8 @@ if __name__ == "__main__":
     store_path = os.environ.get("CIN_STORE", "cin-gateway.db")
     configure(store_path=None if store_path == "off" else store_path,
               miner_tokens=tokens or None,
-              require_token=(True if os.environ.get("CIN_REQUIRE_MINER_TOKEN") == "1"
-                             else None))
+              require_token=(os.environ.get(
+                  "CIN_REQUIRE_MINER_TOKEN", "1") == "1"))
     port = int(os.environ.get("CIN_PORT", "8790"))
     host = os.environ.get("CIN_HOST", "127.0.0.1")
     print(f"gateway on {host}:{port} store={store_path} "

@@ -33,6 +33,11 @@ PARAMS = {
     "sla_spot_floor": _f("ALKAID_SLA_SPOT_FLOOR", 0.90),  # 0.90-0.95: spot rate
     # < sla_spot_floor or cheating: bond slashed + demoted to spot
     "bond_slash_frac": _f("ALKAID_BOND_SLASH_FRAC", 0.5),
+    # Proven cheating slashes the WHOLE bond: with bond sized
+    # m*G_seg (audit_params, m=500) a 50% slash would halve the
+    # effective multiple to 250 (EV margin 2.5x -> 1.25x at
+    # p=0.5%). SLA collapse keeps 50%; cheating is not SLA.
+    "cheat_bond_slash_frac": _f("ALKAID_CHEAT_BOND_SLASH_FRAC", 1.0),
     # calibration / probe shape
     "probe_ctx_chars": int(_f("ALKAID_PROBE_CTX_CHARS", 8000)),
     "probe_max_tokens": int(_f("ALKAID_PROBE_MAX_TOKENS", 256)),
@@ -49,7 +54,9 @@ PARAMS = {
 def rent_factor(sla, cheating=False, p=PARAMS):
     """Fraction of contracted rent actually paid for a window.
     Returns (factor, bond_slash_frac, demote_to_spot)."""
-    if cheating or sla < p["sla_spot_floor"]:
+    if cheating:
+        return 0.0, p["cheat_bond_slash_frac"], True
+    if sla < p["sla_spot_floor"]:
         return 0.0, p["bond_slash_frac"], True
     if sla >= p["sla_full"]:
         return 1.0, 0.0, False

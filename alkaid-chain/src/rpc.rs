@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Per-IP token buckets, read vs write tiers. Env-tunable:
 /// ALKAID_RPC_READ_BURST (120) / ALKAID_RPC_READ_PER_SEC (2)
@@ -30,7 +30,7 @@ impl RateLimiter {
             (env_f64("ALKAID_RPC_READ_BURST", 120.0), env_f64("ALKAID_RPC_READ_PER_SEC", 2.0))
         };
         let now = Instant::now();
-        let mut map = self.buckets.lock().unwrap();
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 10000 { map.retain(|_, (_, seen)| now.duration_since(*seen).as_secs() < 3600); }
         let entry = map.entry((ip, write)).or_insert((burst, now));
         let elapsed = now.duration_since(entry.1).as_secs_f64();
@@ -51,7 +51,7 @@ pub fn handle_rpc(node: &SharedNode, req: &Value) -> Value {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
     let result: Result<Value, String> = (|| {
-        let mut n = node.lock().unwrap();
+        let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
         Ok(match method {
             "alkaid_height" => json!({ "height": n.chain.state.height }),
             "alkaid_balance" => {
@@ -240,6 +240,10 @@ pub fn serve_rpc(addr: &str, node: SharedNode) -> std::io::Result<()> {
             active.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
                 let _guard = scopeguard(active);
+                // S-fix #4: read/write timeouts (Slowloris slots
+                // must expire, not pin all 64 connections).
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
                 let mut reader = BufReader::new(match s.try_clone() { Ok(x) => x, Err(_) => return });
                 let mut first = String::new();
                 if reader.by_ref().take(65537).read_line(&mut first).is_err() { return; }
@@ -247,17 +251,27 @@ pub fn serve_rpc(addr: &str, node: SharedNode) -> std::io::Result<()> {
                 let is_post = first.starts_with("POST");
                 if first.starts_with("OPTIONS") {
                     // drain headers, answer CORS preflight (public read RPC)
+                    let mut total = 0usize;
                     loop { let mut h = String::new();
-                        if reader.read_line(&mut h).is_err() || h.trim().is_empty() { break; } }
+                        if reader.by_ref().take(8193).read_line(&mut h).is_err()
+                            || h.len() > 8192 { return; }
+                        total += h.len();
+                        if total > 16384 { return; }
+                        if h.trim().is_empty() { break; } }
                     let _ = write!(s, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n");
                     return;
                 }
                 let body: String = if is_post {
                     // minimal HTTP: headers until blank, then Content-Length body
                     let mut len = 0usize;
+                    let mut total = 0usize;
                     loop {
                         let mut h = String::new();
-                        if reader.read_line(&mut h).is_err() { return; }
+                        // S-fix #4: per-line + total header caps.
+                        if reader.by_ref().take(8193).read_line(&mut h).is_err()
+                            || h.len() > 8192 { return; }
+                        total += h.len();
+                        if total > 16384 { return; }
                         if h.trim().is_empty() { break; }
                         if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
                             len = v.trim().parse().unwrap_or(0);
@@ -297,11 +311,17 @@ pub fn serve_rpc(addr: &str, node: SharedNode) -> std::io::Result<()> {
 /// Client helper: one JSON-RPC call over raw TCP.
 pub fn rpc_call(addr: &str, method: &str, params: Value) -> std::io::Result<Value> {
     let mut s = std::net::TcpStream::connect(addr)?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
     let req = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     writeln!(s, "{req}")?;
     let mut reader = BufReader::new(s);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    reader.by_ref().take(1_048_577).read_line(&mut line)?;
+    if line.len() > 1_048_576 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData, "rpc reply too large"));
+    }
     Ok(serde_json::from_str(&line).unwrap_or(json!(null)))
 }
 

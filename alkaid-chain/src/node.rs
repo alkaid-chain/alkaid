@@ -128,6 +128,13 @@ impl Node {
                     .collect())
                 .unwrap_or_default();
             if !snap_validators.is_empty() && snap_validators != validators {
+                // S-fix #13: a snapshot whose validator set is
+                // disjoint from the operator-configured set is not
+                // a rotation, it is a foreign/tampered snapshot
+                // (its signer would be self-appointed). Reject.
+                if !snap_validators.iter().any(|v| validators.contains(v)) {
+                    panic!("snapshot validator set disjoint from configured set");
+                }
                 rotated_from = Some(snap_validators.clone());
             }
             let replay_set = if snap_validators.is_empty() {
@@ -301,7 +308,23 @@ impl Node {
     /// caller enforces timing). Still requires set membership.
     pub fn produce_any(&mut self) -> Result<SignedBlock, TxError> {
         let kp = self.keypair.clone().ok_or(TxError::NotValidator)?;
-        let txs = std::mem::take(&mut self.mempool);
+        // S-fix #14: trial-apply each mempool tx in order; evict
+        // poison (expired / nonce-consumed / now-invalid) instead
+        // of letting one bad tx block every future block.
+        let pending = std::mem::take(&mut self.mempool);
+        let mut probe = self.chain.state.clone();
+        let mut txs = Vec::new();
+        for stx in pending {
+            if stx.expiry_height <= self.chain.state.height {
+                continue;
+            }
+            let mut trial = probe.clone();
+            if trial.apply_signed(&stx, &kp.account()).is_ok() {
+                probe = trial;
+                txs.push(stx);
+            }
+        }
+        let txs = txs;
         match self.chain.produce_signed_block(&kp, txs.clone()) {
             Ok(sb) => {
                 self.persist(&sb).map_err(|_| TxError::BadBlock)?;
@@ -328,6 +351,14 @@ impl Node {
 
     fn persist_vote(&self, sv: &SignedVote) {
         let path = self.data_dir.join("votes.log");
+        // S-fix #3: bound votes.log (rotate at cap, default 16MB);
+        // snapshot rewrite keeps only retained votes.
+        let cap: u64 = std::env::var("ALKAID_VOTES_LOG_MAX_BYTES").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(16 * 1024 * 1024);
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > cap {
+            let _ = std::fs::rename(&path,
+                self.data_dir.join("votes.log.1"));
+        }
         match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(mut f) => {
                 if writeln!(f, "{}", to_hex(&encode_vote(sv))).is_err()
@@ -384,12 +415,25 @@ impl Node {
     /// evidence). May trigger this node's precommit into the outbox.
     pub fn add_vote(&mut self, sv: SignedVote)
         -> Result<Option<FinalityCheckpoint>, BftError> {
+        // S-fix #3: verify (validator membership + signature +
+        // dedup) BEFORE persisting. Unauthenticated votes must
+        // never reach disk/fsync.
         let v = &sv.vote;
-        if self.chain.bft.seen_hash(&v.voter, v.height, v.round, v.kind)
-            != Some(v.block_hash) {
+        if !self.chain.bft.is_validator(&v.voter) {
+            return Err(BftError::NotValidator);
+        }
+        if !sv.verify() {
+            return Err(BftError::BadSignature);
+        }
+        let is_new = self.chain.bft.seen_hash(
+            &v.voter, v.height, v.round, v.kind) != Some(v.block_hash);
+        let out = self.chain.add_vote(sv.clone());
+        // Persist only accepted votes, plus equivocation evidence
+        // (validly signed conflicting vote).
+        if is_new && (out.is_ok()
+            || matches!(out, Err(BftError::Equivocation))) {
             self.persist_vote(&sv);
         }
-        let out = self.chain.add_vote(sv);
         self.maybe_vote();
         out
     }
@@ -397,14 +441,19 @@ impl Node {
     /// Apply a peer's finality checkpoint certificate.
     pub fn apply_checkpoint(&mut self, cp: &FinalityCheckpoint)
         -> Result<Option<FinalityCheckpoint>, BftError> {
-        for sv in &cp.precommits {
-            let v = &sv.vote;
-            if self.chain.bft.seen_hash(&v.voter, v.height, v.round, v.kind)
-                != Some(v.block_hash) {
-                self.persist_vote(sv);
-            }
-        }
+        // S-fix #3: verify the certificate first; persist only
+        // after it applies (chain.apply_checkpoint verifies quorum
+        // signatures before recording anything).
+        let new_votes: Vec<SignedVote> = cp.precommits.iter()
+            .filter(|sv| {
+                let v = &sv.vote;
+                self.chain.bft.seen_hash(&v.voter, v.height, v.round,
+                    v.kind) != Some(v.block_hash)
+            }).cloned().collect();
         let out = self.chain.apply_checkpoint(cp);
+        if out.is_ok() {
+            for sv in &new_votes { self.persist_vote(sv); }
+        }
         self.maybe_vote();
         out
     }
@@ -530,21 +579,28 @@ fn parse_acct_hex(s: &str) -> Option<AccountId> {
     from_hex(s)?.try_into().ok()
 }
 
-fn acct_map_parse(v: &Value) -> std::collections::BTreeMap<AccountId, AcuBalance> {
+fn acct_map_parse(v: &Value)
+    -> Option<std::collections::BTreeMap<AccountId, AcuBalance>> {
+    // S-fix #13: strict -- a malformed entry rejects the snapshot
+    // instead of being silently dropped (balance deletion).
     let mut m = std::collections::BTreeMap::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            if let (Some(a), Some(n)) = (parse_acct_hex(k), val.as_i64()) {
-                m.insert(a, AcuBalance::from_micro(n));
-            }
-        }
+    if v.is_null() { return Some(m); }
+    for (k, val) in v.as_object()? {
+        m.insert(parse_acct_hex(k)?,
+                 AcuBalance::from_micro(val.as_i64()?));
     }
-    m
+    Some(m)
 }
 
 pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chain> {
-    // M14: verify state_hash/signature when present (legacy snapshots
-    // without them are accepted once for migration, then rewritten).
+    // S-fix #13: signature is MANDATORY (validator-set signer over
+    // the state hash). Unsigned legacy snapshots load only under
+    // explicit operator opt-in for one-time migration.
+    let allow_unsigned =
+        std::env::var("ALKAID_ALLOW_UNSIGNED_SNAPSHOT").as_deref() == Ok("1");
+    if v["state_hash"].as_str().is_none() && !allow_unsigned {
+        return None;
+    }
     if let Some(h) = v["state_hash"].as_str() {
         let mut bare = v.clone();
         if let Some(obj) = bare.as_object_mut() {
@@ -553,6 +609,11 @@ pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chai
         }
         let canon = serde_json::to_string(&bare).ok()?;
         if to_hex(&sha256(canon.as_bytes())) != h { return None; }
+        if !allow_unsigned
+            && (v["signer"].as_str().is_none()
+                || v["signature"].as_str().is_none()) {
+            return None;
+        }
         if let (Some(signer), Some(sig)) =
             (v["signer"].as_str(), v["signature"].as_str()) {
             let signer_acct = parse_acct_hex(signer)?;
@@ -565,10 +626,10 @@ pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chai
     }
     let mut st = crate::State::default();
     st.height = v["height"].as_u64()?;
-    st.balances = acct_map_parse(&v["balances"]);
-    st.redeemable = acct_map_parse(&v["redeemable"]);
-    st.stakes = acct_map_parse(&v["stakes"]);
-    st.stakes_redeemable = acct_map_parse(&v["stakes_redeemable"]);
+    st.balances = acct_map_parse(&v["balances"])?;
+    st.redeemable = acct_map_parse(&v["redeemable"])?;
+    st.stakes = acct_map_parse(&v["stakes"])?;
+    st.stakes_redeemable = acct_map_parse(&v["stakes_redeemable"])?;
     if let Some(a) = v["settled_tasks"].as_array() {
         for x in a {
             if let Some(id) = x.as_u64() {
@@ -612,7 +673,7 @@ pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chai
         }
     }
     st.total_workload = crate::AcuWorkload::from_micro(v["total_workload"].as_i64().unwrap_or(0));
-    st.miner_workload = acct_map_parse(&v["miner_workload"]).into_iter()
+    st.miner_workload = acct_map_parse(&v["miner_workload"])?.into_iter()
         .map(|(k, val)| (k, crate::AcuWorkload::from_micro(val.micro()))).collect();
     if let Some(a) = v["escrows"].as_array() {
         for e in a {
@@ -701,6 +762,29 @@ pub fn chain_from_snapshot(v: &Value, validators: Vec<AccountId>) -> Option<Chai
         if *amt <= 0 || *red < 0 || *red > *amt { return None; }
     }
     if st.total_issued < 0 || st.total_burned < 0 { return None; }
+    // S-fix #13: remaining invariants (orphan redeemable, orders,
+    // credits, workload/fees non-negative).
+    for (acct, red) in &st.redeemable {
+        if *red < 0 || *red > st.balance(acct) { return None; }
+    }
+    for (acct, sr) in &st.stakes_redeemable {
+        if *sr < 0 || *sr > st.stake(acct) { return None; }
+    }
+    for (_, amt, red, price) in st.sell_orders.values() {
+        if *amt <= 0 || *red < 0 || *red > *amt || *price < 0 {
+            return None;
+        }
+    }
+    for (_, _, _, cap, _, coll, coll_red) in st.compute_credits.values() {
+        if cap.micro() < 0 || *coll < 0 || *coll_red < 0
+            || *coll_red > *coll { return None; }
+    }
+    if st.total_workload.micro() < 0
+        || st.miner_workload.values().any(|w| w.micro() < 0)
+        || st.irreversible_fees < 0 || st.subsidy_paid < 0
+        || st.period_budget < 0 || st.issued_in_period < 0 {
+        return None;
+    }
     Some(Chain::from_snapshot(st, validators, last_hash))
 }
 
@@ -731,7 +815,7 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
         match parts.as_slice() {
             ["HELLO", h] => {
                 let peer_h: u64 = h.parse().unwrap_or(0);
-                let my_h = node.lock().unwrap().chain.state.height;
+                let my_h = node.lock().unwrap_or_else(|e| e.into_inner()).chain.state.height;
                 if peer_h > my_h {
                     let _ = writeln!(writer, "GETBLOCKS {}", my_h + 1);
                 } else {
@@ -741,7 +825,7 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
             ["GETBLOCKS", from] => {
                 let from: u64 = from.parse().unwrap_or(1);
                 let blocks: Vec<String> = {
-                    let n = node.lock().unwrap();
+                    let n = node.lock().unwrap_or_else(|e| e.into_inner());
                     n.chain.blocks.iter()
                         .filter(|b| b.block.height >= from)
                         .take(P2P_PAGE)
@@ -753,7 +837,7 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
             }
             ["BLOCK", hex] => {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
-                    let mut n = node.lock().unwrap();
+                    let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.accept(sb);
                     // Reply with our prevote/precommit on this conn.
                     for sv in n.take_outbox_votes() {
@@ -764,7 +848,7 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
             }
             ["VOTE", hex] => {
                 if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
-                    let mut n = node.lock().unwrap();
+                    let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.add_vote(sv);
                     for out in n.take_outbox_votes() {
                         let _ = writeln!(writer, "VOTE {}", to_hex(&encode_vote(&out)));
@@ -774,12 +858,18 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
             }
             ["TX", hex] => {
                 if let Some(stx) = from_hex(hex).and_then(|b| decode_signed_tx(&b)) {
-                    let _ = node.lock().unwrap().submit_tx(stx);
+                    let _ = node.lock().unwrap_or_else(|e| e.into_inner()).submit_tx(stx);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// RAII connection counter (S-fix #2/#4): decrements even on panic.
+struct ConnCount(Arc<AtomicUsize>);
+impl Drop for ConnCount {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
 pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
@@ -793,10 +883,10 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
                 if active.load(Ordering::Relaxed) >= P2P_MAX_CONN { continue; }
                 active.fetch_add(1, Ordering::Relaxed);
                 let n = node.clone();
-                let active = active.clone();
+                let guard = ConnCount(active.clone());
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     handle_conn(PeerStream::Unix(s), n);
-                    active.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         }
@@ -804,15 +894,37 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
     }
     let listener = TcpListener::bind(addr)?;
     let active = Arc::new(AtomicUsize::new(0));
+    // S-fix #4: per-IP connection cap so one host cannot occupy
+    // every P2P slot (Slowloris / slot exhaustion).
+    let per_ip: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let max_per_ip: usize = std::env::var("ALKAID_P2P_MAX_PER_IP").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(4);
     for stream in listener.incoming() {
         if let Ok(s) = stream {
             if active.load(Ordering::Relaxed) >= P2P_MAX_CONN { continue; }
+            let ip = s.peer_addr().map(|a| a.ip())
+                .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+            {
+                let mut map = per_ip.lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let c = map.entry(ip).or_insert(0);
+                if *c >= max_per_ip { continue; }
+                *c += 1;
+            }
             active.fetch_add(1, Ordering::Relaxed);
             let n = node.clone();
-            let active = active.clone();
+            let guard = ConnCount(active.clone());
+            let per_ip = per_ip.clone();
             std::thread::spawn(move || {
+                let _guard = guard;
                 handle_conn(PeerStream::Tcp(s), n);
-                active.fetch_sub(1, Ordering::Relaxed);
+                let mut map = per_ip.lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = map.get_mut(&ip) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 { map.remove(&ip); }
+                }
             });
         }
     }
@@ -824,7 +936,7 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
 pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
     let mut stream = PeerStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let my_h = node.lock().unwrap().chain.state.height;
+    let my_h = node.lock().unwrap_or_else(|e| e.into_inner()).chain.state.height;
     writeln!(stream, "HELLO {my_h}")?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -839,9 +951,17 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
                 let from: u64 = from.parse().unwrap_or(1);
                 // peer wants our blocks: but this conn is client side;
                 // push them as BLOCK gossip instead.
+                // Page the push like GETBLOCKS replies: writing an
+                // unbounded block run while the peer replies VOTE
+                // per block deadlocks on socket buffers when the
+                // height gap is large (prod 2027-01-01: v2 lagging
+                // 2093 blocks froze node0/v3 startup sync, RPC
+                // never listened). Repeated stale-sync rounds push
+                // subsequent pages until the peer catches up.
                 let blocks: Vec<String> = {
-                    let n = node.lock().unwrap();
+                    let n = node.lock().unwrap_or_else(|e| e.into_inner());
                     n.chain.blocks.iter().filter(|b| b.block.height >= from)
+                        .take(P2P_PAGE)
                         .map(|b| to_hex(&encode_signed_block(b))).collect()
                 };
                 for b in blocks { writeln!(stream, "BLOCK {b}")?; }
@@ -859,7 +979,7 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
                     last_height = sb.block.height;
                     page_blocks += 1;
-                    let mut n = node.lock().unwrap();
+                    let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.accept(sb);
                     for sv in n.take_outbox_votes() {
                         let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&sv)));
@@ -868,7 +988,7 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
             }
             ["VOTE", hex] => {
                 if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
-                    let mut n = node.lock().unwrap();
+                    let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.add_vote(sv);
                     for out in n.take_outbox_votes() {
                         let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&out)));

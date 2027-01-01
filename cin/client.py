@@ -46,6 +46,7 @@ import sys, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import shard as S
+from . import jacobi as J
 from .chain import Buyer, Chain, Keypair, MIN_TOKENS, price_micro
 
 MODEL_NAME = S.MODEL_NAME                 # "minicpm5-1b"
@@ -59,11 +60,23 @@ DEFAULT_RPC = "http://rpc.generalintelligence.top:25748/"
 DEFAULT_BOOTSTRAP = "https://generalintelligence.top/gateway"
 
 
+class _NoCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """S-fix #8: redirects must stay on the same host."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from urllib.parse import urlparse
+        if urlparse(newurl).hostname != urlparse(req.full_url).hostname:
+            raise urllib.error.HTTPError(
+                newurl, code, "cross-host redirect refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg,
+                                        headers, newurl)
+
+_OPENER = urllib.request.build_opener(_NoCrossHostRedirect)
+
 def _http_json(url, data=None, timeout=30, headers=None):
     req = urllib.request.Request(
         url, data=json.dumps(data).encode() if data is not None else None,
         headers={"Content-Type": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
         return json.load(r)
 
 
@@ -109,6 +122,7 @@ class Peer:
         self.embed = bool(info.get("embed"))
         self.head = bool(info.get("head"))
         self.spec_hash = info.get("spec_hash")
+        self.comp = bool(info.get("comp"))
         self.engine = info.get("engine")
         self.source = source
         self.stake = stake
@@ -122,6 +136,7 @@ class Peer:
                 "ranges": [list(r) for r in self.ranges],
                 "embed": self.embed, "head": self.head,
                 "spec_hash": self.spec_hash, "engine": self.engine,
+                "comp": self.comp,
                 "source": self.source, "registered": self.registered,
                 "stake_micro": self.stake}
 
@@ -129,11 +144,25 @@ class Peer:
 class Client:
     def __init__(self, peers=(), bootstrap=None, rpc=DEFAULT_RPC,
                  key_file=None, spec_hash=EXPECTED_SPEC_HASH,
-                 bits=32, audit_rate=0.0, audit_seed=None,
+                 bits=32, audit_rate=None, audit_seed=None,
                  shard_cache=None, peer_token=None, tokenizer=None,
                  pay_micro=None, escrow_deadline_blocks=600,
                  require_registered=True, settle=True,
-                 allow_unpaid=False, block_timeout=900, log=print):
+                 allow_unpaid=False, block_timeout=900, log=print,
+                 jacobi_window=None, comp=None):
+        # Jacobi/Lookahead switch (impl-2): explicit arg wins, else
+        # CIN_SHARD_JACOBI_WINDOW env, else 0 = serial protocol.
+        if jacobi_window is None:
+            jacobi_window = int(os.environ.get(
+                "CIN_SHARD_JACOBI_WINDOW", "0") or 0)
+        if not 0 <= int(jacobi_window) <= 32:
+            raise ValueError("jacobi_window must be 0..32")
+        self.jacobi_window = int(jacobi_window)
+        # ALC1 wire compression grey switch (impl-3): explicit arg
+        # > CIN_SHARD_COMP env > off. Only with comp peers.
+        if comp is None:
+            comp = os.environ.get("CIN_SHARD_COMP") == "1"
+        self.comp = bool(comp) and S.comp_available()
         self.peer_urls = [p.rstrip("/") for p in peers]
         self.bootstrap = bootstrap.rstrip("/") if bootstrap else None
         self.rpc = rpc
@@ -141,8 +170,16 @@ class Client:
         self.key_file = key_file
         self.spec_hash = spec_hash
         self.bits = bits
+        from .audit_params import P_AUDIT
+        if audit_rate is None:
+            audit_rate = P_AUDIT  # 指标三 p=0.5% (m=500 bonded)
+        # S-fix #1: paid settlement never below policy audit floor;
+        # audit coin is secret (predictable caller seed ignored).
+        if settle:
+            audit_rate = max(P_AUDIT, min(1.0, float(audit_rate)))
         self.audit_rate = audit_rate
-        self.rng = random.Random(audit_seed)
+        import secrets as _secrets
+        self.rng = random.Random(_secrets.randbits(128))
         self.shard_cache = shard_cache
         self._ref = None
         self.peer_token = peer_token
@@ -181,8 +218,16 @@ class Client:
                     if not m.get("online", True):
                         continue
                     if m.get("endpoint"):
+                        try:
+                            from .netguard import \
+                                validate_public_endpoint
+                            ep = validate_public_endpoint(m["endpoint"])
+                        except ValueError as e:
+                            errors.append(
+                                f"bootstrap endpoint rejected: {e}")
+                            continue
                         candidates.setdefault(
-                            m["endpoint"].rstrip("/"),
+                            ep,
                             (str(m.get("owner", "")).lower(), "bootstrap"))
                     else:
                         poll_only.append({
@@ -313,7 +358,14 @@ class Client:
     def _call_block(self, peer, task, inp):
         headers = ({"X-Shard-Token": self.peer_token}
                    if self.peer_token else None)
-        body = {**task, "input_b64": base64.b64encode(inp).decode(),
+        use_comp = bool(self.comp and getattr(peer, "comp", False))
+        wire, in_comp = inp, False
+        if use_comp and not task["embed"]:
+            wire = S.comp_encode_raw(inp, task["T"], task["bits"])
+            in_comp = True
+        body = {**task, "input_b64": base64.b64encode(wire).decode(),
+                "input_comp": in_comp,
+                "output_comp": bool(use_comp and not task["head"]),
                 "input_hash": S.sha256_hex(inp)}
         r = _http_json(peer.endpoint + "/shard/block", body,
                        timeout=self.block_timeout, headers=headers)
@@ -328,10 +380,30 @@ class Client:
             lh = r.get("logits_hash") or ""
             if nxt is None or len(lh) != 64:
                 raise RuntimeError("head block needs next_token+logits_hash")
-            out_bytes = struct.pack("<q", int(nxt)) + bytes.fromhex(lh)
-            result = {"next_token": int(nxt), "logits_hash": lh}
+            if task.get("jacobi_window"):
+                nts = r.get("next_tokens")
+                if (not isinstance(nts, list)
+                        or len(nts) != task["T"]
+                        or any(type(t) is not int
+                               or not 0 <= t < 2 ** 31 for t in nts)
+                        or nts[-1] != int(nxt)):
+                    raise RuntimeError(
+                        "jacobi head needs next_tokens[T] ending "
+                        "in next_token")
+                out_bytes = (struct.pack("<q", task["T"])
+                             + struct.pack(f"<{task['T']}q", *nts)
+                             + bytes.fromhex(lh))
+                result = {"next_token": int(nxt), "logits_hash": lh,
+                          "next_tokens": nts}
+            else:
+                out_bytes = struct.pack("<q", int(nxt)) + \
+                    bytes.fromhex(lh)
+                result = {"next_token": int(nxt), "logits_hash": lh}
         else:
             out_bytes = base64.b64decode(r.get("output_b64") or "")
+            if r.get("output_comp"):
+                out_bytes = S.comp_decode_raw(
+                    out_bytes, task["T"], task["bits"])
             expect = task["T"] * S.iface_bytes_per_token(task["bits"])
             if len(out_bytes) != expect:
                 raise RuntimeError(
@@ -363,16 +435,29 @@ class Client:
         ref = self._reference()
         if ref is not None:
             t0 = time.time()
-            if task["embed"]:
+            if task["head"]:
+                if task["embed"]:
+                    nxt, logits_b = S.block_forward(
+                        ref, a, b, None, embed_tokens=tokens,
+                        head=True)
+                else:
+                    nxt, logits_b = S.block_forward(
+                        ref, a, b,
+                        S.iface_decode(inp, task["T"], task["bits"]),
+                        head=True)
+                ok = (nxt == result["next_token"] and
+                      S.sha256_hex(logits_b) == result["logits_hash"])
+                if ok and task.get("jacobi_window"):
+                    import numpy as _np
+                    lg = _np.frombuffer(logits_b,
+                                        dtype="<i8").reshape(
+                                            task["T"], -1)
+                    ok = [int(v) for v in _np.argmax(lg, axis=1)] \
+                        == result["next_tokens"]
+            elif task["embed"]:
                 x = S.block_forward(ref, a, b, None, embed_tokens=tokens)
                 exp = S.iface_encode(x, task["bits"])
                 ok = exp == result["output_bytes"]
-            elif task["head"]:
-                nxt, logits_b = S.block_forward(
-                    ref, a, b, S.iface_decode(inp, task["T"], task["bits"]),
-                    head=True)
-                ok = (nxt == result["next_token"] and
-                      S.sha256_hex(logits_b) == result["logits_hash"])
             else:
                 x = S.block_forward(
                     ref, a, b, S.iface_decode(inp, task["T"], task["bits"]))
@@ -452,17 +537,29 @@ class Client:
         records, audits, heads = [], [], []
         prompt_len = len(tokens)
         t_start = time.time()
+        jacobi_history = []
+        pool = None
+        guess = []
+        if self.jacobi_window:
+            pool = J.NGramPool()
+            pool.harvest(tokens)
+            guess = J._initial_guess(
+                tokens, min(self.jacobi_window, n_new), pool, "pool")
         try:
-            for step in range(n_new):
+            step = 0
+            while len(tokens) - prompt_len < n_new:
+                dispatch = list(tokens) + list(guess)
                 prev_hash = ""
-                inp = json.dumps(tokens).encode()
+                inp = json.dumps(dispatch).encode()
                 nxt = None
+                next_tokens = None
                 for bi, (a, b, peer) in enumerate(pipeline):
                     task = {"job_id": job_id, "step": step,
                             "block_idx": bi, "layers": [a, b],
                             "embed": bi == 0,
                             "head": bi == len(pipeline) - 1,
-                            "bits": self.bits, "T": len(tokens),
+                            "bits": self.bits, "T": len(dispatch),
+                            "jacobi_window": self.jacobi_window,
                             "prev_hash": prev_hash}
                     result = self._call_block(peer, task, inp)
                     rec = {"step": step, "block_idx": bi,
@@ -476,19 +573,55 @@ class Client:
                     if self.audit_rate > 0 and \
                             self.rng.random() < self.audit_rate:
                         audit = self._audit(peers, peer, task, inp,
-                                            result, tokens)
+                                            result, dispatch)
+                        if self.settle and audit.get("ok") is None:
+                            raise RuntimeError(
+                                "audit selected but unavailable "
+                                "(no auditor); settlement held, "
+                                "escrow refundable after deadline")
                         audits.append({"step": step, "block_idx": bi,
                                        "layers": [a, b],
                                        "owner": peer.owner, **audit})
                     prev_hash = result["output_hash"]
                     if task["head"]:
                         nxt = result["next_token"]
+                        next_tokens = result.get("next_tokens")
                     else:
                         inp = result["output_bytes"]
-                tokens.append(nxt)
                 heads.append(prev_hash)
-                if on_token:
-                    on_token(nxt, step)
+                if self.jacobi_window:
+                    # lock accepted prefix + bonus (>= 1, exact)
+                    locked_len = len(tokens)
+                    p = list(next_tokens[locked_len - 1:
+                                         locked_len + len(guess)])
+                    acc = J._accepted(guess, p)
+                    remaining = n_new - (locked_len - prompt_len)
+                    new_locked = (guess[:acc] + [p[acc]])[:remaining]
+                    jacobi_history.append({
+                        "iteration": step, "guess": list(guess),
+                        "accepted": acc,
+                        "locked": len(new_locked),
+                        "rows": len(dispatch)})
+                    # pool-locked refill: harvest locked text only
+                    tokens = tokens + new_locked
+                    pool.harvest(tokens)
+                    if on_token:
+                        for t in new_locked:
+                            on_token(t, step)
+                    remaining = n_new - (len(tokens) - prompt_len)
+                    if remaining > 0:
+                        need = min(self.jacobi_window, remaining)
+                        traj = list(p[acc + 1:])
+                        cont = pool.lookup(tokens, need)
+                        guess = (cont + traj
+                                 + [tokens[-1]] * need)[:need] \
+                            if cont else \
+                            (traj + [tokens[-1]] * need)[:need]
+                else:
+                    tokens.append(nxt)
+                    if on_token:
+                        on_token(nxt, step)
+                step += 1
         except Exception as e:
             # Escrows stay locked until deadline, then refundable via
             # `cin.client refund --task-id N`. Never settle a failed
@@ -517,6 +650,10 @@ class Client:
                           "endpoint": p.endpoint, "engine": p.engine}
                          for a, b, p in pipeline],
             "records": records, "audits": audits,
+            "jacobi_window": self.jacobi_window,
+            "jacobi_iterations": (len(jacobi_history)
+                                  if self.jacobi_window else None),
+            "jacobi_history": jacobi_history,
             "discovery": discovery,
             "payment": {"total_micro": total_pay if self.settle else 0,
                         "quote_micro": total_pay,
@@ -717,7 +854,11 @@ def _add_common(a):
                         "miners are not paid)")
     a.add_argument("--spec-hash", default=EXPECTED_SPEC_HASH)
     a.add_argument("--bits", type=int, default=32, choices=(32, 12, 8))
-    a.add_argument("--audit-rate", type=float, default=0.0)
+    a.add_argument("--jacobi-window", type=int, default=None,
+                   help="Jacobi/Lookahead guess window (0=serial; "
+                        "default CIN_SHARD_JACOBI_WINDOW or 0)")
+    a.add_argument("--audit-rate", type=float, default=None,
+                   help="default: audit_params P_AUDIT=0.005")
     a.add_argument("--shard-cache",
                    help="local integer weight cache for reference audits")
     a.add_argument("--peer-token", help="X-Shard-Token for miners")
@@ -757,7 +898,10 @@ def _client_from_args(args):
         else cfg.get("pay_micro"),
         escrow_deadline_blocks=args.escrow_deadline_blocks,
         require_registered=not args.allow_unregistered,
-        settle=not args.no_settle)
+        settle=not args.no_settle,
+        jacobi_window=(args.jacobi_window
+                       if getattr(args, "jacobi_window", None)
+                       is not None else cfg.get("jacobi_window")))
 
 
 def main(argv=None):

@@ -148,3 +148,22 @@ python3 -m cin.miner --shard --shard-layers 0:8 \
 - 一次一个生成任务串行执行（流水线本身是串行的）；并发需求在
   客户端外排队，或起多个客户端实例配不同买家钱包（同一钱包
   并发发交易会 nonce 冲突）。
+
+## Jacobi/Lookahead 整块并行解码（可选，impl-2）
+
+`--jacobi-window 4`（或环境变量 `CIN_SHARD_JACOBI_WINDOW=4`，配置
+文件 `"jacobi_window": 4`；0 = 原串行协议，默认关）：每轮把已锁
+前缀 + W 个猜测 token 整块过流水线，head 矿工返回全位置 argmax
+（`next_tokens`，进哈希链承诺，审计逐比特复算），客户端锁死被
+接受的前缀 + bonus token（每轮至少锁 1 个），输出与串行贪心
+逐 token 一致——只是流水线往返次数变少，跨洲高 RTT 时收益最大。
+网关侧同名开关：`POST /shard/submit` 传 `"jacobi_window": 4`，
+或网关环境变量 `CIN_SHARD_JACOBI_WINDOW`。实测数字与判定见
+`underlayer/impl-2.md`。
+
+## ALC1 激活压缩（可选，impl-3）
+
+环境变量 `CIN_SHARD_COMP=1`（默认关）：只对宣告 `"comp": true`
+的矿工启用字节平面+brotli 无损压缩（bits32 实测约 0.63× 字节）；
+哈希链仍对 canonical 字节验证，输出逐比特不变。网关侧同名
+环境变量控制网关→矿工方向。

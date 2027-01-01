@@ -104,18 +104,29 @@ python3 -m cin.miner --shard \
 
 - `--shard-layers a:b` 自选块大小，可逗号多段；含 0 层自动做
   embedding，含 24 层自动做 lm_head。
-- **C 引擎（opt-in，默认关）**：默认 Python 参考实现，够用且
-  零构建。想提速可自建分片 C 引擎（开源仓 `shard-c/`，
-  `make shard_c_nodnnl` 纯手写 kernel 无第三方依赖），启动前
-  设 `CIN_SHARD_C_BIN=/path/to/shard_c` 即走 C 子进程，与
-  Python 参考逐比特一致；C 失败自动回退 Python 并打日志，
-  `CIN_SHARD_C_STRICT=1` 则不回退直接报错。不设该变量 =
-  行为与之前完全一致。
+- **C 引擎（install.sh 默认构建并启用）**：矿工包带 `shard-c/`
+  源码，`sh install.sh` 默认尝试构建纯手写 kernel 版
+  （`shard_c_nodnnl`，无第三方依赖），成功就自动设置
+  `CIN_SHARD_C_BIN` 并写进 `miner.json` 的 `shard_c_bin`，
+  分片矿工启动即走 C 子进程，与 Python 参考逐比特一致。
+  无编译器、构建失败或 CPU 不支持 AVX512-VNNI 时，install
+  会明说回退 Python 参考实现——功能不受影响，只是慢；
+  装好编译器重跑 install 即可启用。`ALKAID_C_BUILD=0` 跳过
+  构建。运行时 C 失败也自动回退 Python 并打日志，
+  `CIN_SHARD_C_STRICT=1` 则不回退直接报错。手动指定：
+  `CIN_SHARD_C_BIN=/path/to/shard_c` 或 `--shard-c-bin`。
 - 依赖只有 Python 3.10+ 和 numpy，不需要推理引擎、不需要显卡。
 - 收益仍只来自真实付费订单，零发行；分片订单按块结算上链。
 - 定位批量任务：流水线单流延迟 = 块数 ×（块计算 + 网络），
   不适合实时聊天；多订单并发时各块并行满载。
 - 规范与任务格式：`GET https://generalintelligence.top/gateway/shard/spec`。
+- **直连模式（去中心化客户端直连你）**：有公网可达地址时可加
+  `--shard-serve 8792 --shard-endpoint http://<公网地址>:8792`，
+  矿工会向网关目录公布 endpoint，去中心化客户端（见
+  CLIENT-README.md）发现后直连你的 `/shard/block` 算块、
+  自己 escrow/settle，网关不在执行路径里。公网暴露务必加
+  `--shard-serve-token` 或防火墙白名单。NAT 后无公网地址就
+  继续用网关轮询模式，客户端直连不到你（会在发现结果里明说）。
 
 
 ## 审计与防作弊
@@ -161,15 +172,18 @@ curl -O http://generalintelligence.top/downloads/alkaid-miner-pack.tar.gz
 
 矿工包 `alkaid-miner-pack.tar.gz` 内含：
 
-- `cin/` 矿工客户端（纯 Python 标准库，无第三方依赖）
+- `cin/` 矿工客户端 + 网关 + 去中心化客户端 `cin.client`
+  （纯 Python 标准库；分片计算需要 numpy）
+- `shard-c/` 分片 C 引擎源码（install.sh 默认构建启用，
+  失败回退 Python 并明说）
 - `alkaid-wallet` 钱包 CLI 二进制（Linux x86_64；其他平台见包内
   `BUILD-WALLET.md` 自行 `cargo build --release`）
-- `miner.example.json` 示例配置
-- 本文件
+- `miner.example.json` / `client.example.json` 示例配置
+- 本文件 + `CLIENT-README.md`（去中心化客户端用法）
 
 ```bash
 tar xzf alkaid-miner-pack.tar.gz && cd alkaid-miner-pack
-sh install.sh        # 一键：检测引擎/生成钱包/零质押注册/连网关
+sh install.sh        # 一键：构建 C 引擎（失败回退 Python）/检测引擎/生成钱包/零质押注册/连网关
 # 或 sh install.sh --mock 先自测全流程（不需显卡/引擎，默认跳过链上注册；
 #   ALKAID_REGISTER=1 可强制 mock 下也注册）。注意在矿工包目录里运行，
 #   脚本需要同目录的 alkaid-wallet 与 cin/。
@@ -290,6 +304,15 @@ curl -X POST http://127.0.0.1:8790/v1/chat/completions \
   -d '{"model":"minicpm5-1b","messages":[{"role":"user","content":"你好"}],"max_tokens":64}'
 ```
 
+## Jacobi 整块任务（impl-2，自动支持）
+
+网关/客户端开启 Jacobi/Lookahead 后，分片任务会带
+`jacobi_window` 字段、T 行数包含猜测窗口；head 矿工需额外返回
+`next_tokens`（全位置 argmax）。当前矿工（Python 与 C 引擎路径）
+自动处理，无需配置；`/shard/info` 以 `"jacobi": true` 宣告。
+旧矿工收到 Jacobi 任务会因缺 `next_tokens` 被网关拒绝该块并
+重派——升级矿工即可。原理与实测见 `underlayer/impl-2.md`。
+
 ## 常见错误
 
 - `engine: DOWN`：引擎没起或端口不对，检查第三步和 `CIN_ENGINE`。
@@ -301,3 +324,11 @@ curl -X POST http://127.0.0.1:8790/v1/chat/completions \
   余额不足被区块拒绝；查 `nonce` 后重试，不要并发用同一钱包。
 - 长时间没任务：该模型当前需求低，或信誉/排名靠后；换招募中的模型，
   或挂整租 offer 锁定窗口收入。
+
+## ALC1 激活压缩（impl-3，自动宣告、默认关）
+
+矿工在注册与 `/shard/info` 以 `"comp": true` 宣告支持 ALC1
+字节平面+brotli 无损激活压缩（需 python brotli）。是否启用由
+网关/客户端的灰度开关 `CIN_SHARD_COMP=1` 决定（默认关）；开启后
+任务带 `input_comp`/`output_comp` 字段，矿工自动解压/压缩。
+哈希链始终对 canonical 解码后字节，压缩不改变任何承诺。

@@ -16,6 +16,28 @@ Interface between blocks: exact int32 residual, or quantized
 (bits=8/12: 8 outlier dims exact int32 + rest per-token power-of-two
 scale). Quantization is part of the spec, so verification stays
 bit-exact either way; bits only trade bytes vs model fidelity.
+
+Precision tiers (manifest "weight_bits"):
+- 16 (v3, registered): int16 weights, per-matrix power-of-two FW,
+  embedding stored as bf16 bits, embed_row = round(fp * 2^16).
+- 8 (new, unregistered): int8 weights. Matrices (incl. lm_head) use
+  per-output-row power-of-two FW (fw registry value is a list, one
+  exponent per row; requantization is rshift_round(acc, FW[row])),
+  norm vectors per-vector FW, embedding per-row int8 with
+  embed_row = w_i8 << (FA - FW[row]) (exact integer, no fp at run
+  time). Activations are unchanged: int32 fixed point 2^16, same
+  LUTs / rmsnorm / softmax / attention constants. Only the weight
+  representation changes, so bit-exactness arguments carry over
+  verbatim (integer accumulation is associative; per-row shift is a
+  pure function of the row index). Per-row (vs per-matrix) scale is
+  the one structural change: it stops one outlier row from setting
+  the quantum for the whole matrix, at a cost of 1 byte/row of FW
+  registry (~0.49 MB for this model).
+
+Wire compression (iface_encode_comp): lossless byte-plane split of
+the interface payload (BloomBee-style MSB/LSB lanes) + brotli entropy
+coding per plane. Compression is transport-only: decode reproduces
+the exact iface bytes, so hashes/verification are unaffected.
 """
 import hashlib, json, math, os, struct
 import numpy as np
@@ -37,24 +59,53 @@ _HF_NAMES = {"q": "self_attn.q_proj.weight", "k": "self_attn.k_proj.weight",
 
 
 def rshift_round(acc, s):
+    """Round-half-away-from-zero acc / 2^s. s may be scalar or an
+    array broadcastable against acc (per-row FW); s < 0 is an exact
+    left shift (only possible if a weight row max exceeds qmax)."""
     s_arr = np.asarray(s)
     half = np.where(s_arr > 0, 1 << np.maximum(s_arr - 1, 0), 0)
-    return np.where(acc >= 0, (acc + half) >> s_arr,
-                    -((-acc + half) >> s_arr))
+    shifted = np.where(acc >= 0,
+                       (acc + half) >> np.maximum(s_arr, 0),
+                       -((-acc + half) >> np.maximum(s_arr, 0)))
+    return np.where(s_arr < 0,
+                    np.left_shift(acc, np.maximum(-s_arr, 0)), shifted)
 
 
-def quant_weight(w):
+def quant_weight(w, bits=16, per_row=False):
+    """fp matrix/vector -> (int16|int8, FW). FW is an int (per-matrix /
+    per-vector) or, with per_row=True on a 2-D matrix, a list of one
+    power-of-two exponent per output row. |w_int| <= 2^(bits-1)-1,
+    max resolution at that scale; round-half-even (np.round), as v3."""
+    qmax = (1 << (bits - 1)) - 1
+    dt = np.int16 if bits == 16 else np.int8
+    if per_row and w.ndim == 2:
+        m = np.abs(w).astype(np.float64).max(axis=1)
+        FW = np.zeros(w.shape[0], dtype=np.int64)
+        nz = m > 0
+        # largest FW with m * 2^FW <= qmax, per row
+        FW[nz] = np.floor(np.log2(qmax / m[nz])).astype(np.int64)
+        while np.any(m * (2.0 ** FW) > qmax):
+            FW[m * (2.0 ** FW) > qmax] -= 1
+        while np.any(m * (2.0 ** (FW + 1)) <= qmax):
+            FW[m * (2.0 ** (FW + 1)) <= qmax] += 1
+        wi = np.empty(w.shape, dtype=dt)
+        step = max(1, int(2e7 // max(w.shape[-1], 1)))
+        for i in range(0, w.shape[0], step):
+            wi[i:i + step] = np.round(
+                w[i:i + step].astype(np.float64)
+                * (2.0 ** FW[i:i + step])[:, None]).clip(-qmax, qmax)
+        return wi, [int(v) for v in FW]
     m = float(np.abs(w).max())
-    FW = 14
-    while m * (1 << FW) > 32767:
+    FW = 14 if bits == 16 else 6
+    while m * (1 << FW) > qmax:
         FW -= 1
-    while m * (1 << (FW + 1)) <= 32767:
+    while m * (1 << (FW + 1)) <= qmax:
         FW += 1
-    wi = np.empty(w.shape, dtype=np.int16)
+    wi = np.empty(w.shape, dtype=dt)
     step = max(1, int(2e7 // max(w.shape[-1], 1))) if w.ndim == 2 else w.shape[0]
     for i in range(0, w.shape[0], step):
         wi[i:i + step] = np.round(
-            w[i:i + step].astype(np.float64) * (1 << FW)).clip(-32767, 32767)
+            w[i:i + step].astype(np.float64) * (1 << FW)).clip(-qmax, qmax)
     return wi, FW
 
 
@@ -165,10 +216,14 @@ def softmax_int(scores):
     return (e * ONE + s // 2) // s
 
 
-def spec_hash(fw_registry):
+def spec_hash(fw_registry, weight_bits=16, per_row=False, embed_bits=16):
     h = hashlib.sha256()
-    h.update(json.dumps({"FA": FA, "fw": fw_registry},
-                        sort_keys=True).encode())
+    payload = {"FA": FA, "fw": fw_registry}
+    if weight_bits != 16:  # keep the registered v3 hash byte-identical
+        payload["tier"] = {"weight_bits": weight_bits,
+                           "per_row": bool(per_row),
+                           "embed_bits": embed_bits}
+    h.update(json.dumps(payload, sort_keys=True).encode())
     for tab in (SILU_TAB, EXP_TAB, ROPE_COS, ROPE_SIN):
         h.update(tab.astype("<i8").tobytes())
     return h.hexdigest()
@@ -193,25 +248,37 @@ class Safetensors:
 
 
 def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
-                embed_head=True, log=print):
-    """Quantize fp weights -> int16 .npy cache + manifest.json.
-    Idempotent: existing matrices are kept (spec is deterministic)."""
+                embed_head=True, log=print, weight_bits=16,
+                per_row=None, embed_bits=None):
+    """Quantize fp weights -> .npy cache + manifest.json.
+    weight_bits=16: v3 tier. weight_bits=8: int8 tier (per-row matrix
+    scales + per-row int8 embedding by default; embed_bits=16 keeps
+    the bf16 embedding for A/B). Idempotent per cache dir."""
+    if per_row is None:
+        per_row = weight_bits == 8
+    if embed_bits is None:
+        embed_bits = weight_bits
     os.makedirs(cache_dir, exist_ok=True)
     man_path = os.path.join(cache_dir, "manifest.json")
     man = {"model": MODEL_NAME, "fw": {}, "row1": {}}
     if os.path.exists(man_path):
         man = json.load(open(man_path))
+        if man.get("weight_bits", 16) != weight_bits:
+            raise ValueError("cache dir already holds another tier")
+    man["weight_bits"] = weight_bits
+    man["per_row"] = bool(per_row)
+    man["embed_bits"] = embed_bits
     st = Safetensors(safetensors_path)
 
     def put(name, fp):
         path = os.path.join(cache_dir, name + ".npy")
         if name in man["fw"] and os.path.exists(path):
             return
-        wi, FW = quant_weight(fp)
+        wi, FW = quant_weight(fp, bits=weight_bits, per_row=per_row)
         np.save(path, wi)
         man["fw"][name] = FW
         man["row1"][name] = _row1(wi) if wi.ndim == 2 else 0
-        log(f"cached {name} {wi.shape} FW={FW}")
+        log(f"cached {name} {wi.shape} FW={FW if not isinstance(FW, list) else 'per-row'}")
 
     for li in layers:
         for k in LAYER_KEYS:
@@ -221,18 +288,37 @@ def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
     if embed_head:
         put("lm", st.bf16("lm_head.weight"))
         put("fn", st.bf16("model.norm.weight"))
-        # embedding rows are used unquantized (round(fp*2^16)); store
-        # bf16 bits so any holder can reproduce embed_row exactly.
+        # embedding: v3 stores bf16 bits (embed_row = round(fp*2^16));
+        # int8 tier stores per-row int8 + FW list (exact integer row).
+        # An int8 cache keeps both files so embed_bits can be A/B'd;
+        # tier volume accounting counts only the int8 file.
+        e = st.hdr["model.embed_tokens.weight"]
+        s0, t0 = e["data_offsets"]
+        vocab = e["shape"][0]
         epath = os.path.join(cache_dir, "embed_bf16.npy")
         if not os.path.exists(epath):
-            e = st.hdr["model.embed_tokens.weight"]
-            s, t = e["data_offsets"]
             u = np.frombuffer(st.mm, dtype=np.uint16,
-                              count=(t - s) // 2, offset=st.base + s)
+                              count=(t0 - s0) // 2, offset=st.base + s0)
             np.save(epath, u.reshape(e["shape"]).copy())
             log(f"cached embed_bf16 {e['shape']}")
+        if embed_bits == 8 and "embed_fw" not in man:
+            wi = np.empty(e["shape"], dtype=np.int8)
+            fw_all = []
+            for i in range(0, vocab, 4096):  # chunk: fp32 copy is 800MB
+                j = min(vocab, i + 4096)
+                u = np.frombuffer(st.mm, dtype=np.uint16,
+                                  count=(j - i) * H,
+                                  offset=st.base + s0 + i * H * 2)
+                fp = (u.astype(np.uint32) << 16).view(np.float32).reshape(j - i, H)
+                chunk, fw = quant_weight(fp, bits=8, per_row=True)
+                wi[i:j] = chunk
+                fw_all += fw
+            np.save(os.path.join(cache_dir, "embed_i8.npy"), wi)
+            man["embed_fw"] = fw_all
+            log(f"cached embed_i8 {wi.shape} FW=per-row")
     if len(man["fw"]) >= LAYERS * len(LAYER_KEYS) + 2:
-        man["spec_hash"] = spec_hash(man["fw"])
+        man["spec_hash"] = spec_hash(man["fw"], weight_bits, per_row,
+                                     embed_bits)
     json.dump(man, open(man_path, "w"))
     return man
 
@@ -240,10 +326,14 @@ def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
 class ShardWeights:
     """mmap-backed integer weights from a cache dir."""
 
-    def __init__(self, cache_dir):
+    def __init__(self, cache_dir, embed_bits=None):
         self.dir = cache_dir
         self.man = json.load(open(os.path.join(cache_dir, "manifest.json")))
         self.fw = self.man["fw"]
+        self.weight_bits = self.man.get("weight_bits", 16)
+        self.per_row = self.man.get("per_row", False)
+        self.embed_bits = (self.man.get("embed_bits", 16)
+                           if embed_bits is None else embed_bits)
         self._mmap = {}
 
     def mat(self, name):
@@ -255,9 +345,17 @@ class ShardWeights:
     def lin(self, x, name):
         acc = exact_matmul(x, self.mat(name),
                            row1=self.man["row1"].get(name))
-        return rshift_round(acc, self.fw[name]).astype(np.int64)
+        fw = self.fw[name]  # int, or per-row list (broadcast over rows)
+        return rshift_round(acc, np.asarray(fw)).astype(np.int64)
 
     def embed_row(self, tokens):
+        if self.embed_bits == 8:
+            rows = self.mat("embed_i8")[list(tokens)].astype(np.int64)
+            fw = np.asarray(self.man["embed_fw"], dtype=np.int64)[list(tokens)]
+            sh = FA - fw  # value = w_i8 * 2^(FA-FW), exact
+            return np.where(sh[:, None] >= 0,
+                            rows << np.maximum(sh, 0)[:, None],
+                            rshift_round(rows, np.maximum(-sh, 0)[:, None]))
         rows = self.mat("embed_bf16")[list(tokens)]
         w = (rows.astype(np.uint32) << 16).view(np.float32)
         return np.round(w.astype(np.float64) * ONE).astype(np.int64)
@@ -269,8 +367,10 @@ class ShardWeights:
                     if not os.path.exists(
                             os.path.join(self.dir, f"L{li}.{k}.npy")):
                         return False
+            embed_file = ("embed_i8.npy" if self.embed_bits == 8
+                          else "embed_bf16.npy")
             if embed and not os.path.exists(
-                    os.path.join(self.dir, "embed_bf16.npy")):
+                    os.path.join(self.dir, embed_file)):
                 return False
             if head and not (os.path.exists(os.path.join(self.dir, "lm.npy"))
                              and os.path.exists(
@@ -368,6 +468,274 @@ def iface_bytes_per_token(bits):
         1 if bits == 8 else 2)
 
 
+# ---- lossless wire compression: byte-plane split + entropy coding ----
+# BloomBee-style: an int32 residual's little-endian byte planes have
+# wildly different entropies (LSB ~8 bit/byte, MSB ~sign extension,
+# <1 bit/byte). Splitting planes before entropy coding stops the
+# random low bytes from polluting the compressible high bytes --
+# plain brotli on the interleaved stream cannot separate them.
+# brotli per plane = Huffman/ANS-class entropy coding + LZ within
+# the plane. Transport-only: decode is byte-exact, hashes unchanged.
+# Header: magic ALC1 | mode u8 | raw_len u32le | section lens u32le...
+# Modes: 0 raw, 1 brotli(raw), 2 planes(raw), 3 planes(xor-delta over
+# tokens), 4 planes(transposed by dim), 5 iface sections (bits 8/12:
+# brotli(exponents) + planes(exact dims) + brotli(quantized rest)).
+_COMP_MAGIC = b"ALC1"
+
+
+def _brotli():
+    try:
+        import brotli
+        return brotli
+    except ImportError:
+        return None
+
+
+def plane_entropies(x):
+    """Order-0 entropy (bit/byte) of each LE byte plane of int32 x."""
+    a = np.ascontiguousarray(x, dtype="<i4").view(np.uint8).reshape(-1, 4)
+    out = []
+    for i in range(4):
+        c = np.bincount(a[:, i], minlength=256).astype(np.float64)
+        pr = c[c > 0] / c.sum()
+        out.append(float(-(pr * np.log2(pr)).sum()))
+    return out
+
+
+def _planes_comp(arr_i32, brotli, quality):
+    a = np.ascontiguousarray(arr_i32, dtype="<i4").view(np.uint8)
+    a = a.reshape(-1, 4)
+    parts = [brotli.compress(a[:, i].tobytes(), quality=quality)
+             for i in range(4)]
+    return parts
+
+
+_BROTLI_DEC = None
+
+
+def _brotli_decomp_capped(part, expected):
+    """Decompress with a hard output cap: a hostile/corrupt frame
+    must not expand beyond the exact section size the header
+    implies (decompression-bomb guard). The python brotli binding
+    has no output cap, so go through libbrotlidec with a fixed
+    expected+1 buffer; fall back to length-check-after if the
+    shared lib is unavailable."""
+    global _BROTLI_DEC
+    if _BROTLI_DEC is None:
+        try:
+            import ctypes
+            lib = ctypes.CDLL("libbrotlidec.so.1")
+            lib.BrotliDecoderDecompress.restype = ctypes.c_int
+            _BROTLI_DEC = lib
+        except OSError:
+            _BROTLI_DEC = False
+    if _BROTLI_DEC:
+        import ctypes
+        out = ctypes.create_string_buffer(expected + 1)
+        out_len = ctypes.c_size_t(expected + 1)
+        rc = _BROTLI_DEC.BrotliDecoderDecompress(
+            len(part), part, ctypes.byref(out_len), out)
+        if rc != 1 or out_len.value != expected:
+            raise ValueError("compressed section size mismatch")
+        return out.raw[:expected]
+    brotli = _brotli()
+    out = brotli.decompress(part)
+    if len(out) != expected:
+        raise ValueError("compressed section size mismatch")
+    return out
+
+
+def _planes_decomp(parts, count):
+    a = np.empty((count, 4), dtype=np.uint8)
+    for i, part in enumerate(parts):
+        a[:, i] = np.frombuffer(
+            _brotli_decomp_capped(part, count), dtype=np.uint8)
+    return a.view("<i4").reshape(-1).astype(np.int64)
+
+
+def iface_encode_comp(x, bits=32, quality=5, try_all=False):
+    """Residual (T,H) -> compressed wire bytes (lossless).
+    Default policy encodes ONE candidate (mode 2 for T==1, mode 4
+    for T>1 -- chosen from measured boundary activations, see
+    underlayer/impl-1-3.md) and falls back to raw if it does not
+    shrink; try_all=True encodes every candidate and keeps the
+    smallest (bench/offline use; encoder latency ~#candidates)."""
+    brotli = _brotli()
+    raw = iface_encode(x, bits)
+    if brotli is None:
+        return _COMP_MAGIC + bytes([0]) + struct.pack("<I", len(raw)) + raw
+    T = x.shape[0]
+    cands = []  # (mode, [section bytes])
+    def add(mode):
+        if mode == 1:
+            cands.append((1, [brotli.compress(raw, quality=quality)]))
+        elif mode == 2:
+            cands.append((2, _planes_comp(x, brotli, quality)))
+        elif mode == 3:
+            d = x.copy()
+            if T > 1:
+                d[1:] = (x[1:].astype(np.int64)
+                         ^ x[:-1].astype(np.int64))
+            cands.append((3, _planes_comp(d, brotli, quality)))
+        elif mode == 4:
+            cands.append((4, _planes_comp(
+                np.ascontiguousarray(x.T), brotli, quality)))
+        elif mode == 5:
+            rest_n = H - len(EXACT_DIMS)
+            qsz = rest_n * (1 if bits == 8 else 2)
+            head, exact_b, q_b = raw[:T], raw[T:T + T * 32], raw[T + T * 32:]
+            assert len(q_b) == T * qsz
+            exact = np.frombuffer(exact_b, dtype="<i4").astype(np.int64)
+            parts = [brotli.compress(head, quality=quality)]
+            parts += _planes_comp(exact, brotli, quality)
+            parts.append(brotli.compress(q_b, quality=quality))
+            cands.append((5, parts))
+    if bits == 32:
+        modes = [1, 2, 3, 4] if try_all else [2 if T == 1 else 4]
+    else:
+        # measured: T==1 section framing loses to plain brotli
+        modes = [1, 5] if try_all else [1 if T == 1 else 5]
+    for m in modes:
+        add(m)
+    def frame(mode, parts):
+        hdr = _COMP_MAGIC + bytes([mode]) + struct.pack("<I", len(raw))
+        hdr += b"".join(struct.pack("<I", len(p)) for p in parts)
+        return hdr + b"".join(parts)
+    best = min((frame(m, parts) for m, parts in cands), key=len)
+    raw_frame = frame(0, [raw])
+    return best if len(best) < len(raw_frame) else raw_frame
+
+
+def iface_decode_comp(buf, T, bits=32):
+    """Inverse of iface_encode_comp -> residual (T,H) int64, exact."""
+    # Validate everything the peer controls before allocating:
+    # magic, mode, T/bits consistency, raw_len, section lengths
+    # summing exactly to the frame size.
+    if len(buf) < 9 or buf[:4] != _COMP_MAGIC:
+        raise ValueError("bad compression magic")
+    if bits not in (8, 12, 32) or T <= 0:
+        raise ValueError("bad T/bits for compressed frame")
+    mode = buf[4]
+    if mode not in (0, 1, 2, 3, 4, 5):
+        raise ValueError(f"bad compression mode {mode}")
+    raw_len = struct.unpack("<I", buf[5:9])[0]
+    if raw_len != iface_bytes_per_token(bits) * T:
+        raise ValueError("compressed frame raw_len mismatch")
+    if (mode in (2, 3, 4) and bits != 32) or (mode == 5 and bits == 32):
+        raise ValueError("compression mode/bits mismatch")
+    nsec = {0: 1, 1: 1, 2: 4, 3: 4, 4: 4, 5: 6}[mode]
+    if len(buf) < 9 + 4 * nsec:
+        raise ValueError("truncated compression header")
+    lens = [struct.unpack("<I", buf[9 + 4 * i:13 + 4 * i])[0]
+            for i in range(nsec)]
+    if 9 + 4 * nsec + sum(lens) != len(buf):
+        raise ValueError("compressed frame length mismatch")
+    if len(buf) > raw_len + 9 + 4 * nsec:
+        raise ValueError("compressed frame larger than raw")
+    off = 9 + 4 * nsec
+    parts = []
+    for ln in lens:
+        parts.append(buf[off:off + ln])
+        off += ln
+    if mode == 0:
+        return iface_decode(parts[0], T, bits)
+    brotli = _brotli()
+    if brotli is None:
+        raise ValueError("brotli required to decode compressed frame")
+    if mode == 1:
+        return iface_decode(_brotli_decomp_capped(parts[0], raw_len),
+                            T, bits)
+    if mode in (2, 3, 4):
+        flat = _planes_decomp(parts, T * H)
+        if mode == 2:
+            return flat.reshape(T, H)
+        if mode == 4:
+            return flat.reshape(H, T).T.copy()
+        d = flat.reshape(T, H)
+        x = np.empty_like(d)
+        x[0] = d[0]
+        for t in range(1, T):  # xor-delta inverse (int32 semantics)
+            x[t] = (d[t].astype(np.int32)
+                    ^ x[t - 1].astype(np.int32)).astype(np.int64)
+        return x
+    # mode 5: rebuild the exact iface payload, then decode it
+    head = _brotli_decomp_capped(parts[0], T)
+    exact = _planes_decomp(parts[1:5], T * len(EXACT_DIMS))
+    q_b = _brotli_decomp_capped(parts[5], raw_len - T - T * 32)
+    raw = head + exact.astype("<i4").tobytes() + q_b
+    assert len(raw) == raw_len
+    return iface_decode(raw, T, bits)
+
+
+def comp_available():
+    """True iff ALC1 frames can be encoded/decoded here (brotli)."""
+    return _brotli() is not None
+
+
+def comp_encode_raw(raw, T, bits=32, quality=5):
+    """Canonical iface bytes -> ALC1 frame, byte-preserving.
+
+    Transport wiring must use this, not iface_encode_comp(decode):
+    for bits 8/12 decode->re-encode can pick a smaller exponent and
+    change the canonical bytes the hash chain commits to. Here the
+    frame sections are built from `raw` itself (mode 5 / mode 1),
+    and comp_decode_raw returns `raw` exactly. bits=32 decode is
+    identity, so the plane modes are safe there."""
+    if bits not in (8, 12, 32) or T <= 0:
+        raise ValueError("bad T/bits for compressed frame")
+    if len(raw) != iface_bytes_per_token(bits) * T:
+        raise ValueError("raw iface length mismatch")
+    if bits == 32:
+        return iface_encode_comp(iface_decode(raw, T, bits), bits,
+                                 quality=quality)
+    brotli = _brotli()
+    def frame(mode, parts):
+        hdr = _COMP_MAGIC + bytes([mode]) + struct.pack("<I", len(raw))
+        hdr += b"".join(struct.pack("<I", len(x)) for x in parts)
+        return hdr + b"".join(parts)
+    if brotli is None:
+        return frame(0, [raw])
+    if T == 1:
+        cand = frame(1, [brotli.compress(raw, quality=quality)])
+    else:
+        head, exact_b, q_b = raw[:T], raw[T:T + T * 32], raw[T + T * 32:]
+        exact = np.frombuffer(exact_b, dtype="<i4").astype(np.int64)
+        parts = [brotli.compress(head, quality=quality)]
+        parts += _planes_comp(exact, brotli, quality)
+        parts.append(brotli.compress(q_b, quality=quality))
+        cand = frame(5, parts)
+    raw_frame = frame(0, [raw])
+    return cand if len(cand) < len(raw_frame) else raw_frame
+
+
+def comp_decode_raw(buf, T, bits=32):
+    """ALC1 frame -> canonical iface bytes exactly (inverse of
+    comp_encode_raw; also accepts every iface_encode_comp frame).
+    Same validation as iface_decode_comp."""
+    x = iface_decode_comp(buf, T, bits)
+    if bits == 32:
+        return iface_encode(x, bits)
+    # bits 8/12: rebuild raw from sections, never re-quantize
+    mode = buf[4]
+    nsec = {0: 1, 1: 1, 5: 6}[mode]
+    lens = [struct.unpack("<I", buf[9 + 4 * i:13 + 4 * i])[0]
+            for i in range(nsec)]
+    off = 9 + 4 * nsec
+    parts = []
+    for ln in lens:
+        parts.append(buf[off:off + ln]); off += ln
+    if mode == 0:
+        return parts[0]
+    if mode == 1:
+        return _brotli_decomp_capped(
+            parts[0], iface_bytes_per_token(bits) * T)
+    head = _brotli_decomp_capped(parts[0], T)
+    exact = _planes_decomp(parts[1:5], T * len(EXACT_DIMS))
+    q_b = _brotli_decomp_capped(
+        parts[5], iface_bytes_per_token(bits) * T - T - T * 32)
+    return head + exact.astype("<i4").tobytes() + q_b
+
+
 # ---- hash chain -------------------------------------------------------
 def block_hash(prev_hex, block_id, input_bytes, output_bytes):
     h = hashlib.sha256()
@@ -424,9 +792,14 @@ class Tokenizer:
         return bs.decode("utf-8", "replace")
 
 
-def reference_generate(sw, tokens, n_new, blocks=None, bits=32):
+def reference_generate(sw, tokens, n_new, blocks=None, bits=32,
+                       comp=False):
     """In-process reference: greedy generation through block ranges.
-    Returns (all_tokens, per-step hash chain heads)."""
+    Returns (all_tokens, per-step hash chain heads). comp=True puts
+    iface_encode_comp frames on the (simulated) wire between blocks;
+    hashes are over the canonical decoded iface bytes either way, so
+    heads are identical with and without compression -- compression
+    is transport-only and cannot fork verification."""
     if blocks is None:
         blocks = [(0, LAYERS)]
     toks = list(tokens)
@@ -441,15 +814,19 @@ def reference_generate(sw, tokens, n_new, blocks=None, bits=32):
             if bi == 0:
                 x = block_forward(sw, a, b, None, embed_tokens=toks)
             elif bi == len(blocks) - 1:
-                nxt, logits_b = block_forward(
-                    sw, a, b, iface_decode(inp, len(toks), bits), head=True)
+                wire = iface_encode_comp(x, bits) if comp else inp
+                x_in = (iface_decode_comp(wire, len(toks), bits) if comp
+                        else iface_decode(inp, len(toks), bits))
+                nxt, logits_b = block_forward(sw, a, b, x_in, head=True)
                 prev = block_hash(
                     prev, bi, inp, struct.pack("<q", nxt)
                     + bytes.fromhex(sha256_hex(logits_b)))
                 break
             else:
-                x = block_forward(sw, a, b,
-                                  iface_decode(inp, len(toks), bits))
+                wire = iface_encode_comp(x, bits) if comp else inp
+                x_in = (iface_decode_comp(wire, len(toks), bits) if comp
+                        else iface_decode(inp, len(toks), bits))
+                x = block_forward(sw, a, b, x_in)
             prev = block_hash(prev, bi, inp, iface_encode(x, bits))
         if len(blocks) == 1:
             # single block did embed+layers; head still needed
@@ -474,6 +851,14 @@ def spec_announcement(man=None):
             "embed": "first block takes token ids, embeds locally",
             "head": "last block returns greedy next_token + logits hash",
             "interface_bits": [32, 12, 8],
+            "precision_tiers": {
+                "16": "int16 weights, per-matrix FW, bf16 embedding (v3)",
+                "8": "int8 weights, per-row FW, per-row int8 embedding; "
+                     "activations int32 2^16 unchanged",
+            },
+            "wire_compression": "optional ALC1 byte-plane+brotli frame "
+                                "(iface_encode_comp); lossless, hashes "
+                                "over canonical decoded iface bytes",
             "interface_bytes_per_token": {
                 str(b): iface_bytes_per_token(b) for b in (32, 12, 8)},
             "input_hash": "sha256 of wire input bytes",

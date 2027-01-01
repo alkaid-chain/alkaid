@@ -1,6 +1,6 @@
 //! Ed25519 keys: account id = public key bytes.
 use crate::AccountId;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -24,7 +24,9 @@ impl Keypair {
 
 pub fn verify(account: &AccountId, msg: &[u8], sig: &[u8; 64]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(account) else { return false };
-    vk.verify(msg, &Signature::from_bytes(sig)).is_ok()
+    // S-fix #12: strict verification rejects small-order /
+    // non-canonical public keys and malleable signatures.
+    vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok()
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -37,6 +39,22 @@ pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 { return None; }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    // S-fix #2: byte-level parse. Slicing &s[i..i+2] panicked on
+    // non-ASCII input (char boundary), and the panic while holding
+    // the node Mutex poisoned it, bricking the node remotely.
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 { return None; }
+    let nib = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        out.push((nib(pair[0])? << 4) | nib(pair[1])?);
+    }
+    Some(out)
 }
