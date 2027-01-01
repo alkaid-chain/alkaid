@@ -117,17 +117,28 @@ fn run_node(args: &[String]) {
         to_hex(&kp.account()), node.chain.state.height);
     let shared = Arc::new(Mutex::new(node));
     let peers = args_all(args, "--peer");
-    for peer in &peers {
-        match sync_with_peer(peer, &shared) {
-            Ok(()) => println!("synced with {peer}, height={}",
-                shared.lock().unwrap_or_else(|e| e.into_inner()).chain.state.height),
-            Err(e) => eprintln!("peer sync failed {peer}: {e}"),
-        }
-    }
+    // RPC listens BEFORE peer sync, and sync runs in the background:
+    // a lagging restart must never leave the node unreachable while
+    // it catches up (prod 2027-01-01: startup sync deadlocked and
+    // RPC never listened). The stale-tip loop below also re-syncs.
     if let Some(rpc) = arg(args, "--rpc") {
         let n = shared.clone();
         std::thread::spawn(move || { let _ = serve_rpc(&rpc, n); });
         println!("rpc listening");
+    }
+    {
+        let n = shared.clone();
+        let sync_peers = peers.clone();
+        std::thread::spawn(move || {
+            for peer in &sync_peers {
+                match sync_with_peer(peer, &n) {
+                    Ok(()) => println!("synced with {peer}, height={}",
+                        n.lock().unwrap_or_else(|e| e.into_inner())
+                            .chain.state.height),
+                    Err(e) => eprintln!("peer sync failed {peer}: {e}"),
+                }
+            }
+        });
     }
     if let Some(ms) = arg(args, "--block-ms") {
         // FLOP-style 1s blocks: validator produces on its rotation

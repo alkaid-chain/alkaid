@@ -54,7 +54,38 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
+/* Kernel arch selection: AVX512-VNNI fast path when compiled for it
+ * (-march=native on a VNNI CPU), AVX2 path with -mavx2, plain scalar
+ * otherwise. All paths are exact integer arithmetic, so output is
+ * bit-identical on every arch; only speed differs. */
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+#define CIN_AVX512 1
+#else
+#define CIN_AVX512 0
+#endif
+#if !CIN_AVX512 && defined(__AVX2__)
+#define CIN_AVX2 1
+#else
+#define CIN_AVX2 0
+#endif
+#if CIN_AVX2
+static inline int32_t reduce256_epi32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    return _mm_cvtsi128_si32(s);
+}
+static inline int64_t reduce256_epi64(__m256i v) {
+    int64_t t[4];
+    _mm256_storeu_si256((__m256i*)t, v);
+    return t[0] + t[1] + t[2] + t[3];
+}
+#endif
 #include <omp.h>
 #ifndef CIN_NO_DNNL
 #include <oneapi/dnnl/dnnl.h>
@@ -412,8 +443,15 @@ static void lin_scalar(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
     }
 }
 
-/* hand vpdpwssd; requires |x| < 2^31 (checked by caller) */
+/* hand kernel; requires |x| < 2^31 (checked by caller).
+ * AVX512-VNNI: vpdpwssd. AVX2: _mm256_madd_epi16 (exact int32 pair
+ * sums, no saturation; lane bound identical, flush every 31 iters).
+ * Scalar fallback otherwise. */
 static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
+#if !CIN_AVX512 && !CIN_AVX2
+    lin_scalar(X, m, Y, rows);
+    return;
+#else
     int K = m->in, N = m->out;
     int16_t* ch = xmalloc((size_t)rows * 3 * K * 2);
     #pragma omp parallel for schedule(static) if(rows > 4)
@@ -428,6 +466,11 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
             ch[((size_t)r * 3 + 1) * K + k] = (int16_t)c1;
             ch[((size_t)r * 3 + 2) * K + k] = (int16_t)c2;
         }
+#if CIN_AVX512
+    const int STEP = 32;
+#else
+    const int STEP = 16;
+#endif
     #pragma omp parallel for schedule(static)
     for (int n = 0; n < N; n++) {
         const int16_t* wrow = m->w ? m->w + (size_t)n * K : NULL;
@@ -435,16 +478,15 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
         for (int r0 = 0; r0 < rows; r0 += 4) {
             int mb = rows - r0 < 4 ? rows - r0 : 4;
             int64_t acc64[4][3] = {{0}};
-            for (int kb = 0; kb < K; kb += 31 * 32) {
-                int kend = kb + 31 * 32 < K ? kb + 31 * 32 : K;
+            for (int kb = 0; kb < K; kb += 31 * STEP) {
+                int kend = kb + 31 * STEP < K ? kb + 31 * STEP : K;
+#if CIN_AVX512
                 __m512i a32[4][3];
                 for (int b = 0; b < mb; b++) for (int c = 0; c < 3; c++) a32[b][c] = _mm512_setzero_si512();
                 for (int k = kb; k < kend; k += 32) {
                     /* int8 tier: sign-extend 32 weight bytes to the
-                     * int16 lanes vpdpwssd wants; weight bytes read
-                     * from RAM halve, widening is 1 instr per 32 MACs
-                     * per chunk-row pair. Overflow bound only tightens
-                     * (|w|<=127 << 32767), same flush cadence. */
+                     * int16 lanes vpdpwssd wants. Overflow bound only
+                     * tightens (|w|<=127), same flush cadence. */
                     __m512i w = wrow8
                         ? _mm512_cvtepi8_epi16(_mm256_loadu_si256(
                               (const __m256i*)(wrow8 + k)))
@@ -457,6 +499,25 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
                 for (int b = 0; b < mb; b++)
                     for (int c = 0; c < 3; c++)
                         acc64[b][c] += _mm512_reduce_add_epi32(a32[b][c]);
+#else /* AVX2 */
+                __m256i a32[4][3];
+                for (int b = 0; b < mb; b++) for (int c = 0; c < 3; c++) a32[b][c] = _mm256_setzero_si256();
+                for (int k = kb; k < kend; k += 16) {
+                    __m256i w = wrow8
+                        ? _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                              (const __m128i*)(wrow8 + k)))
+                        : _mm256_loadu_si256((const __m256i*)(wrow + k));
+                    for (int b = 0; b < mb; b++)
+                        for (int c = 0; c < 3; c++)
+                            a32[b][c] = _mm256_add_epi32(a32[b][c],
+                                _mm256_madd_epi16(w,
+                                    _mm256_loadu_si256((const __m256i*)
+                                        &ch[((size_t)(r0 + b) * 3 + c) * K + k])));
+                }
+                for (int b = 0; b < mb; b++)
+                    for (int c = 0; c < 3; c++)
+                        acc64[b][c] += reduce256_epi32(a32[b][c]);
+#endif
             }
             for (int b = 0; b < mb; b++) {
                 int64_t acc = acc64[b][0] + (acc64[b][1] << 11) + (acc64[b][2] << 22);
@@ -465,6 +526,7 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
         }
     }
     free(ch);
+#endif
 }
 
 /* int8-native hand kernel: vpdpbusd (u8 x s8 -> s32). Activation
@@ -479,6 +541,10 @@ static void lin_hand(const int64_t* X, const Mat* m, int64_t* Y, int rows) {
  * selects the widening path for A/B. */
 static int g_int8_widen = 0;
 static void lin_hand8(const int64_t* X, Mat* m, int64_t* Y, int rows) {
+#if !CIN_AVX512 && !CIN_AVX2
+    lin_scalar(X, m, Y, rows);
+    return;
+#else
     int K = m->in, N = m->out;
     if (!m->wrowsum[0]) {
         m->wrowsum[0] = xmalloc((size_t)N * 4);
@@ -505,6 +571,7 @@ static void lin_hand8(const int64_t* X, Mat* m, int64_t* Y, int rows) {
         const int8_t* wrow = m->w8 + (size_t)n * K;
         for (int r0 = 0; r0 < rows; r0 += 4) {
             int mb = rows - r0 < 4 ? rows - r0 : 4;
+#if CIN_AVX512
             __m512i a[4][4];
             for (int b = 0; b < mb; b++)
                 for (int c = 0; c < 4; c++) a[b][c] = _mm512_setzero_si512();
@@ -525,9 +592,42 @@ static void lin_hand8(const int64_t* X, Mat* m, int64_t* Y, int rows) {
                 Y[(size_t)(r0 + b) * N + n] =
                     rshift_round((int64_t)acc, mat_fw(m, n));
             }
+#else /* AVX2: widen u8/s8 to int16 then madd_epi16.
+       * _mm256_maddubs_epi16 is NOT usable here: pair sum max
+       * 2*255*127 = 64770 > int16 max, saturation would change
+       * results. Widened madd pair sums are exact int32; per-lane
+       * bound K<=4608: 576 products * 255*127 = 1.87e7 << 2^31. */
+            __m256i a[4][4];
+            for (int b = 0; b < mb; b++)
+                for (int c = 0; c < 4; c++) a[b][c] = _mm256_setzero_si256();
+            for (int k = 0; k < K; k += 32) {
+                for (int half = 0; half < 2; half++) {
+                    __m256i w = _mm256_cvtepi8_epi16(_mm_loadu_si128(
+                        (const __m128i*)(wrow + k + 16 * half)));
+                    for (int b = 0; b < mb; b++)
+                        for (int c = 0; c < 4; c++) {
+                            __m256i u = _mm256_cvtepu8_epi16(
+                                _mm_loadu_si128((const __m128i*)
+                                    &ch[((size_t)(r0 + b) * 4 + c) * K
+                                        + k + 16 * half]));
+                            a[b][c] = _mm256_add_epi32(a[b][c],
+                                _mm256_madd_epi16(u, w));
+                        }
+                }
+            }
+            for (int b = 0; b < mb; b++) {
+                __int128 acc = 0;
+                for (int c = 0; c < 4; c++)
+                    acc += (__int128)reduce256_epi32(a[b][c]) << (8 * c);
+                acc -= (__int128)128 * m->wrowsum[0][n] << 24;
+                Y[(size_t)(r0 + b) * N + n] =
+                    rshift_round((int64_t)acc, mat_fw(m, n));
+            }
+#endif
         }
     }
     free(ch);
+#endif
 }
 
 #ifndef CIN_NO_DNNL
@@ -810,6 +910,7 @@ static inline int32_t* kv_ptr(KVBlock* b, int is_v, int layer, int pos) {
 
 /* exact int32 dot, n multiple of 16 */
 static int64_t dot32(const int32_t* a, const int32_t* b, int n) {
+#if CIN_AVX512
     __m512i acc = _mm512_setzero_si512();
     for (int i = 0; i < n; i += 16) {
         __m512i va = _mm512_loadu_si512(a + i);
@@ -819,12 +920,29 @@ static int64_t dot32(const int32_t* a, const int32_t* b, int n) {
             _mm512_srli_epi64(va, 32), _mm512_srli_epi64(vb, 32)));
     }
     return _mm512_reduce_add_epi64(acc);
+#elif CIN_AVX2
+    __m256i acc = _mm256_setzero_si256();
+    for (int i = 0; i < n; i += 8) {
+        __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb = _mm256_loadu_si256((const __m256i*)(b + i));
+        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(va, vb));
+        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(
+            _mm256_srli_epi64(va, 32), _mm256_srli_epi64(vb, 32)));
+    }
+    return reduce256_epi64(acc);
+#else
+    int64_t acc = 0;
+    for (int i = 0; i < n; i++) acc += (int64_t)a[i] * b[i];
+    return acc;
+#endif
 }
 
 /* av[d] = rshift_round(sum_t p[t]*v_t[d], FA); v_t via callback-free
  * pointer array. acc int64 bound: npos<=512, p<=65537, |v|<2^31
  * => |acc| <= 7.2e16 < 2^63. */
 static void att_pv(const int32_t* p32, const int32_t** vptrs, int npos, int64_t* av) {
+    int64_t tmp[HD];
+#if CIN_AVX512
     __m512i acc[HD / 8];
     for (int i = 0; i < HD / 8; i++) acc[i] = _mm512_setzero_si512();
     for (int t = 0; t < npos; t++) {
@@ -837,7 +955,6 @@ static void att_pv(const int32_t* p32, const int32_t** vptrs, int npos, int64_t*
                 _mm512_mul_epi32(pv, _mm512_srli_epi64(vv, 32)));
         }
     }
-    int64_t tmp[HD];
     /* acc[2c] holds even d=16c+2j, acc[2c+1] odd d=16c+2j+1 */
     for (int c = 0; c < HD / 16; c++) {
         int64_t ev[8], od[8];
@@ -845,6 +962,32 @@ static void att_pv(const int32_t* p32, const int32_t** vptrs, int npos, int64_t*
         _mm512_storeu_si512(od, acc[2*c+1]);
         for (int j = 0; j < 8; j++) { tmp[c*16+2*j] = ev[j]; tmp[c*16+2*j+1] = od[j]; }
     }
+#elif CIN_AVX2
+    __m256i acc[HD / 4];
+    for (int i = 0; i < HD / 4; i++) acc[i] = _mm256_setzero_si256();
+    for (int t = 0; t < npos; t++) {
+        __m256i pv = _mm256_set1_epi32(p32[t]);
+        const int32_t* v = vptrs[t];
+        for (int c = 0; c < HD / 8; c++) {
+            __m256i vv = _mm256_loadu_si256((const __m256i*)(v + c * 8));
+            acc[2*c] = _mm256_add_epi64(acc[2*c], _mm256_mul_epi32(pv, vv));
+            acc[2*c+1] = _mm256_add_epi64(acc[2*c+1],
+                _mm256_mul_epi32(pv, _mm256_srli_epi64(vv, 32)));
+        }
+    }
+    /* acc[2c] holds even d=8c+2j, acc[2c+1] odd d=8c+2j+1 */
+    for (int c = 0; c < HD / 8; c++) {
+        int64_t ev[4], od[4];
+        _mm256_storeu_si256((__m256i*)ev, acc[2*c]);
+        _mm256_storeu_si256((__m256i*)od, acc[2*c+1]);
+        for (int j = 0; j < 4; j++) { tmp[c*8+2*j] = ev[j]; tmp[c*8+2*j+1] = od[j]; }
+    }
+#else
+    for (int d = 0; d < HD; d++) tmp[d] = 0;
+    for (int t = 0; t < npos; t++)
+        for (int d = 0; d < HD; d++)
+            tmp[d] += (int64_t)p32[t] * vptrs[t][d];
+#endif
     for (int d = 0; d < HD; d++) av[d] = rshift_round(tmp[d], FA);
 }
 

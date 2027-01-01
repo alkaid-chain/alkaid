@@ -40,6 +40,7 @@ coding per plane. Compression is transport-only: decode reproduces
 the exact iface bytes, so hashes/verification are unaffected.
 """
 import hashlib, json, math, os, struct
+from dataclasses import dataclass, field
 import numpy as np
 
 H, INTER, LAYERS, NQ, NKV, HD = 1536, 4608, 24, 16, 2, 128
@@ -49,6 +50,102 @@ ONE = 1 << FA
 MODEL_NAME = "minicpm5-1b"
 MODEL_ID, MODEL_VERSION = 19, 3   # v3 weights_hash = intspec hash
 EXACT_DIMS = [288, 614, 1312, 745, 25, 1491, 323, 267]
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Dense decoder-only Transformer shape (Llama/Qwen-dense/MiniCPM
+    family). One integer spec, config-driven: layers/hidden/heads/
+    kv_heads/head_dim/vocab/intermediate/rope_theta/norm_eps.
+    Unsupported (rejected loudly, not silently approximated): MoE,
+    MLA, qk-norm, attention/MLP bias, non-SiLU activation, rope
+    scaling/interleaving, multimodal, SSM."""
+    name: str = MODEL_NAME
+    layers: int = LAYERS
+    hidden: int = H
+    intermediate: int = INTER
+    n_heads: int = NQ
+    n_kv_heads: int = NKV
+    head_dim: int = HD
+    vocab: int = 0            # 0 = unknown until weights are seen
+    rope_theta: float = 5000000.0
+    norm_eps: float = 1e-6
+    tie_embeddings: bool = False
+    exact_dims: tuple = tuple(EXACT_DIMS)
+
+    @property
+    def group(self):
+        return self.n_heads // self.n_kv_heads
+
+    @property
+    def attn_scale_num(self):
+        # round(2^19 / sqrt(head_dim)); HD=128 -> 46341 (v3 constant)
+        return int(round((1 << 19) / math.sqrt(self.head_dim)))
+
+    def validate(self):
+        if self.n_heads % self.n_kv_heads:
+            raise ValueError("n_heads must be a multiple of n_kv_heads")
+        if self.head_dim % 2:
+            raise ValueError("head_dim must be even (RoPE pairs)")
+        if any(d >= self.hidden for d in self.exact_dims):
+            raise ValueError("exact_dims outside hidden")
+        return self
+
+    def to_dict(self):
+        return {"name": self.name, "layers": self.layers,
+                "hidden": self.hidden,
+                "intermediate": self.intermediate,
+                "n_heads": self.n_heads, "n_kv_heads": self.n_kv_heads,
+                "head_dim": self.head_dim, "vocab": self.vocab,
+                "rope_theta": self.rope_theta,
+                "norm_eps": self.norm_eps,
+                "tie_embeddings": self.tie_embeddings,
+                "exact_dims": list(self.exact_dims)}
+
+    @classmethod
+    def from_dict(cls, d):
+        d = dict(d)
+        d["exact_dims"] = tuple(d.get("exact_dims", ()))
+        return cls(**d).validate()
+
+    @classmethod
+    def from_hf_config(cls, cfg, name=None):
+        """HF config.json -> ModelConfig. Rejects unsupported
+        architecture features instead of approximating them."""
+        if cfg.get("num_experts") or cfg.get("num_local_experts") \
+                or cfg.get("moe_intermediate_size"):
+            raise ValueError("MoE not supported by dense template")
+        if cfg.get("kv_lora_rank") or cfg.get("q_lora_rank"):
+            raise ValueError("MLA not supported by dense template")
+        if cfg.get("attention_bias") or cfg.get("mlp_bias"):
+            raise ValueError("bias terms not supported by dense template")
+        act = cfg.get("hidden_act", "silu")
+        if act != "silu":
+            raise ValueError(f"activation {act!r} not supported (SiLU only)")
+        if cfg.get("rope_scaling"):
+            raise ValueError("rope_scaling not supported")
+        if cfg.get("rope_interleaved"):
+            raise ValueError("rope_interleaved not supported")
+        hidden = int(cfg["hidden_size"])
+        n_heads = int(cfg["num_attention_heads"])
+        # exact_dims are MiniCPM-specific outlier dims; other models
+        # start with none (bits 8/12 codec still works, less optimal)
+        exact = tuple(EXACT_DIMS) if hidden == H else ()
+        return cls(
+            name=name or cfg.get("model_type", "dense"),
+            layers=int(cfg["num_hidden_layers"]), hidden=hidden,
+            intermediate=int(cfg["intermediate_size"]),
+            n_heads=n_heads,
+            n_kv_heads=int(cfg.get("num_key_value_heads", n_heads)),
+            head_dim=int(cfg.get("head_dim", hidden // n_heads)),
+            vocab=int(cfg.get("vocab_size", 0)),
+            rope_theta=float(cfg.get("rope_theta", 10000.0)),
+            norm_eps=float(cfg.get("rms_norm_eps", 1e-6)),
+            tie_embeddings=bool(cfg.get("tie_word_embeddings", False)),
+            exact_dims=exact).validate()
+
+
+DEFAULT_CONFIG = ModelConfig()
 LAYER_KEYS = ("q", "k", "v", "o", "gate", "up", "down", "ln1", "ln2")
 _HF_NAMES = {"q": "self_attn.q_proj.weight", "k": "self_attn.k_proj.weight",
              "v": "self_attn.v_proj.weight", "o": "self_attn.o_proj.weight",
@@ -111,7 +208,7 @@ def quant_weight(w, bits=16, per_row=False):
 
 def _row1(w_int):
     row1 = 0
-    step = max(1, int(2e7 // max(w_int.shape[1], 1)))
+    step = max(1, int(2e6 // max(w_int.shape[1], 1)))  # slim: cap float64 copy ~16MB
     for i in range(0, w_int.shape[0], step):
         row1 = max(row1, int(np.abs(
             w_int[i:i + step].astype(np.int32)).sum(axis=1).max(initial=0)))
@@ -128,7 +225,7 @@ def exact_matmul(x_int, w_int, row1=None):
     if bound < 2 ** 52:
         xf = x_int.astype(np.float64)
         acc = np.empty((x_int.shape[0], w_int.shape[0]), dtype=np.int64)
-        step = max(1, int(2e7 // max(w_int.shape[1], 1)))
+        step = max(1, int(2e6 // max(w_int.shape[1], 1)))  # slim: cap float64 copy ~16MB
         for i in range(0, w_int.shape[0], step):
             acc[:, i:i + step] = np.rint(
                 xf @ w_int[i:i + step].astype(np.float64).T)
@@ -156,8 +253,8 @@ def _exp_table():
 EXP_TAB = _exp_table()
 
 
-def _rope_tables(max_pos=512):
-    inv = 1.0 / (5000000.0 ** (np.arange(0, HD, 2) / HD))
+def _rope_tables(max_pos=512, head_dim=HD, theta=5000000.0):
+    inv = 1.0 / (theta ** (np.arange(0, head_dim, 2) / head_dim))
     ang = np.arange(max_pos)[:, None] * inv[None, :]
     cos = np.concatenate([np.cos(ang)] * 2, axis=-1)
     sin = np.concatenate([np.sin(ang)] * 2, axis=-1)
@@ -167,6 +264,15 @@ def _rope_tables(max_pos=512):
 
 ROPE_COS, ROPE_SIN = _rope_tables()
 MAX_POS = ROPE_COS.shape[0]
+_ROPE_CACHE = {(HD, 5000000.0): (ROPE_COS, ROPE_SIN)}
+
+
+def rope_tables(cfg):
+    key = (cfg.head_dim, float(cfg.rope_theta))
+    if key not in _ROPE_CACHE:
+        _ROPE_CACHE[key] = _rope_tables(head_dim=cfg.head_dim,
+                                        theta=float(cfg.rope_theta))
+    return _ROPE_CACHE[key]
 
 
 def silu_int(g):
@@ -180,14 +286,14 @@ def silu_int(g):
     return np.where(g >= 16 * ONE, g, np.where(g <= -16 * ONE, 0, out))
 
 
-def rmsnorm_int(x, lnw_int, FW_ln):
-    eps = int(round(1e-6 * (1 << (2 * FA))))
+def rmsnorm_int(x, lnw_int, FW_ln, cfg=DEFAULT_CONFIG):
+    eps = int(round(cfg.norm_eps * (1 << (2 * FA))))
     out = np.empty_like(x)
     lnw = [int(v) for v in lnw_int]
     sh = FA - FW_ln
     for t in range(x.shape[0]):
         row = [int(v) for v in x[t]]
-        mean = sum(v * v for v in row) // H + eps
+        mean = sum(v * v for v in row) // cfg.hidden + eps
         rms_i = math.isqrt(mean)
         for i, v in enumerate(row):
             num = v * lnw[i]
@@ -201,10 +307,12 @@ def rmsnorm_int(x, lnw_int, FW_ln):
     return out
 
 
-def rope_int(x, pos):
-    cos = ROPE_COS[pos][:, None, :]
-    sin = ROPE_SIN[pos][:, None, :]
-    rot = np.concatenate([-x[..., HD // 2:], x[..., :HD // 2]], axis=-1)
+def rope_int(x, pos, cfg=DEFAULT_CONFIG):
+    cos_t, sin_t = rope_tables(cfg)
+    cos = cos_t[pos][:, None, :]
+    sin = sin_t[pos][:, None, :]
+    hd = cfg.head_dim
+    rot = np.concatenate([-x[..., hd // 2:], x[..., :hd // 2]], axis=-1)
     return rshift_round(x * cos + rot * sin, 14)
 
 
@@ -216,15 +324,21 @@ def softmax_int(scores):
     return (e * ONE + s // 2) // s
 
 
-def spec_hash(fw_registry, weight_bits=16, per_row=False, embed_bits=16):
+def spec_hash(fw_registry, weight_bits=16, per_row=False, embed_bits=16,
+              cfg=DEFAULT_CONFIG):
     h = hashlib.sha256()
     payload = {"FA": FA, "fw": fw_registry}
+    if cfg != DEFAULT_CONFIG:
+        # non-default model: config is part of the spec commitment.
+        # Default (MiniCPM5-1B v3) payload stays byte-identical.
+        payload["config"] = cfg.to_dict()
     if weight_bits != 16:  # keep the registered v3 hash byte-identical
         payload["tier"] = {"weight_bits": weight_bits,
                            "per_row": bool(per_row),
                            "embed_bits": embed_bits}
     h.update(json.dumps(payload, sort_keys=True).encode())
-    for tab in (SILU_TAB, EXP_TAB, ROPE_COS, ROPE_SIN):
+    cos_t, sin_t = rope_tables(cfg)
+    for tab in (SILU_TAB, EXP_TAB, cos_t, sin_t):
         h.update(tab.astype("<i8").tobytes())
     return h.hexdigest()
 
@@ -246,10 +360,37 @@ class Safetensors:
         return (u.astype(np.uint32) << 16).view(np.float32).reshape(
             e["shape"]).copy()
 
+    def tensor(self, name):
+        """Any float dtype -> float32 copy (BF16/F16/F32)."""
+        e = self.hdr[name]
+        s, t = e["data_offsets"]
+        dt = e["dtype"]
+        if dt == "BF16":
+            return self.bf16(name)
+        if dt == "F16":
+            return np.frombuffer(self.mm, dtype=np.float16,
+                                 count=(t - s) // 2,
+                                 offset=self.base + s).reshape(
+                                     e["shape"]).astype(np.float32)
+        if dt == "F32":
+            return np.frombuffer(self.mm, dtype=np.float32,
+                                 count=(t - s) // 4,
+                                 offset=self.base + s).reshape(
+                                     e["shape"]).copy()
+        raise ValueError(f"unsupported safetensors dtype {dt}")
 
-def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
+    def resolve(self, suffix):
+        """Find a tensor by suffix across HF prefix conventions
+        (model.layers… / model.model.layers… / layers…)."""
+        for pre in ("model.", "model.model.", ""):
+            if pre + suffix in self.hdr:
+                return pre + suffix
+        raise KeyError(suffix)
+
+
+def build_cache(safetensors_path, cache_dir, layers=None,
                 embed_head=True, log=print, weight_bits=16,
-                per_row=None, embed_bits=None):
+                per_row=None, embed_bits=None, cfg=DEFAULT_CONFIG):
     """Quantize fp weights -> .npy cache + manifest.json.
     weight_bits=16: v3 tier. weight_bits=8: int8 tier (per-row matrix
     scales + per-row int8 embedding by default; embed_bits=16 keeps
@@ -258,16 +399,23 @@ def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
         per_row = weight_bits == 8
     if embed_bits is None:
         embed_bits = weight_bits
+    if layers is None:
+        layers = range(cfg.layers)
     os.makedirs(cache_dir, exist_ok=True)
     man_path = os.path.join(cache_dir, "manifest.json")
-    man = {"model": MODEL_NAME, "fw": {}, "row1": {}}
+    man = {"model": cfg.name, "fw": {}, "row1": {}}
     if os.path.exists(man_path):
         man = json.load(open(man_path))
         if man.get("weight_bits", 16) != weight_bits:
             raise ValueError("cache dir already holds another tier")
+        old_cfg = man.get("config")
+        if old_cfg and ModelConfig.from_dict(old_cfg) != cfg:
+            raise ValueError("cache dir already holds another model")
     man["weight_bits"] = weight_bits
     man["per_row"] = bool(per_row)
     man["embed_bits"] = embed_bits
+    if cfg != DEFAULT_CONFIG:
+        man["config"] = cfg.to_dict()
     st = Safetensors(safetensors_path)
 
     def put(name, fp):
@@ -283,16 +431,22 @@ def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
     for li in layers:
         for k in LAYER_KEYS:
             put(f"L{li}.{k}",
-                st.bf16(f"model.layers.{li}.{_HF_NAMES[k]}"))
+                st.tensor(st.resolve(f"layers.{li}.{_HF_NAMES[k]}")))
         json.dump(man, open(man_path, "w"))
     if embed_head:
-        put("lm", st.bf16("lm_head.weight"))
-        put("fn", st.bf16("model.norm.weight"))
+        embed_name = st.resolve("embed_tokens.weight")
+        if "lm_head.weight" in st.hdr:
+            put("lm", st.tensor("lm_head.weight"))
+        elif cfg.tie_embeddings:
+            put("lm", st.tensor(embed_name))  # tied: lm_head = embedding
+        else:
+            raise KeyError("lm_head.weight missing and not tied")
+        put("fn", st.tensor(st.resolve("norm.weight")))
         # embedding: v3 stores bf16 bits (embed_row = round(fp*2^16));
         # int8 tier stores per-row int8 + FW list (exact integer row).
         # An int8 cache keeps both files so embed_bits can be A/B'd;
         # tier volume accounting counts only the int8 file.
-        e = st.hdr["model.embed_tokens.weight"]
+        e = st.hdr[embed_name]
         s0, t0 = e["data_offsets"]
         vocab = e["shape"][0]
         epath = os.path.join(cache_dir, "embed_bf16.npy")
@@ -307,18 +461,18 @@ def build_cache(safetensors_path, cache_dir, layers=range(LAYERS),
             for i in range(0, vocab, 4096):  # chunk: fp32 copy is 800MB
                 j = min(vocab, i + 4096)
                 u = np.frombuffer(st.mm, dtype=np.uint16,
-                                  count=(j - i) * H,
-                                  offset=st.base + s0 + i * H * 2)
-                fp = (u.astype(np.uint32) << 16).view(np.float32).reshape(j - i, H)
+                                  count=(j - i) * cfg.hidden,
+                                  offset=st.base + s0 + i * cfg.hidden * 2)
+                fp = (u.astype(np.uint32) << 16).view(np.float32).reshape(j - i, cfg.hidden)
                 chunk, fw = quant_weight(fp, bits=8, per_row=True)
                 wi[i:j] = chunk
                 fw_all += fw
             np.save(os.path.join(cache_dir, "embed_i8.npy"), wi)
             man["embed_fw"] = fw_all
             log(f"cached embed_i8 {wi.shape} FW=per-row")
-    if len(man["fw"]) >= LAYERS * len(LAYER_KEYS) + 2:
+    if len(man["fw"]) >= cfg.layers * len(LAYER_KEYS) + 2:
         man["spec_hash"] = spec_hash(man["fw"], weight_bits, per_row,
-                                     embed_bits)
+                                     embed_bits, cfg=cfg)
     json.dump(man, open(man_path, "w"))
     return man
 
@@ -329,6 +483,8 @@ class ShardWeights:
     def __init__(self, cache_dir, embed_bits=None):
         self.dir = cache_dir
         self.man = json.load(open(os.path.join(cache_dir, "manifest.json")))
+        self.cfg = (ModelConfig.from_dict(self.man["config"])
+                    if "config" in self.man else DEFAULT_CONFIG)
         self.fw = self.man["fw"]
         self.weight_bits = self.man.get("weight_bits", 16)
         self.per_row = self.man.get("per_row", False)
@@ -338,9 +494,33 @@ class ShardWeights:
 
     def mat(self, name):
         if name not in self._mmap:
-            self._mmap[name] = np.load(
+            arr = np.load(
                 os.path.join(self.dir, name + ".npy"), mmap_mode="r")
+            # Weights are read once per audit in layer order; random
+            # access advice stops the kernel readahead from faulting
+            # in pages we will not touch again soon (RSS slimming).
+            try:
+                import mmap as _mm
+                arr._mmap.madvise(_mm.MADV_RANDOM)
+            except Exception:
+                pass
+            self._mmap[name] = arr
         return self._mmap[name]
+
+    def release_pages(self):
+        """Drop resident weight pages (MADV_DONTNEED on file-backed
+        mmaps). Pages refault from disk on next use, bit-identical;
+        concurrent readers only pay a refault. Keeps a long-lived
+        gateway's RSS bounded instead of pinning the whole cache."""
+        try:
+            import mmap as _mm
+        except Exception:
+            return
+        for arr in list(self._mmap.values()):
+            try:
+                arr._mmap.madvise(_mm.MADV_DONTNEED)
+            except Exception:
+                pass
 
     def lin(self, x, name):
         acc = exact_matmul(x, self.mat(name),
@@ -417,29 +597,37 @@ def block_forward(sw, a, b, x, embed_tokens=None, head=False,
             raise ValueError(f"T={T} exceeds RoPE table {MAX_POS}")
         pos = np.arange(T)
         mask = np.triu(np.full((T, T), -10 ** 9, dtype=np.int64), 1)
+    cfg = sw.cfg
     for li in range(a, b):
-        h = rmsnorm_int(x, sw.mat(f"L{li}.ln1"), sw.fw[f"L{li}.ln1"])
-        q = rope_int(sw.lin(h, f"L{li}.q").reshape(T, NQ, HD), pos)
-        kk = rope_int(sw.lin(h, f"L{li}.k").reshape(T, NKV, HD), pos)
-        v = sw.lin(h, f"L{li}.v").reshape(T, NKV, HD)
-        att = np.empty((T, NQ, HD), dtype=np.int64)
-        for i in range(NQ):
-            acc = exact_matmul(q[:, i], kk[:, i // GROUP])
+        h = rmsnorm_int(x, sw.mat(f"L{li}.ln1"), sw.fw[f"L{li}.ln1"], cfg)
+        q = rope_int(sw.lin(h, f"L{li}.q").reshape(
+            T, cfg.n_heads, cfg.head_dim), pos, cfg)
+        kk = rope_int(sw.lin(h, f"L{li}.k").reshape(
+            T, cfg.n_kv_heads, cfg.head_dim), pos, cfg)
+        v = sw.lin(h, f"L{li}.v").reshape(T, cfg.n_kv_heads, cfg.head_dim)
+        att = np.empty((T, cfg.n_heads, cfg.head_dim), dtype=np.int64)
+        for i in range(cfg.n_heads):
+            acc = exact_matmul(q[:, i], kk[:, i // cfg.group])
             scores = rshift_round(acc, FA)
-            scores = rshift_round(scores * 46341, 19)
+            scores = rshift_round(scores * cfg.attn_scale_num, 19)
             scores = scores + mask
             p = softmax_int(scores)
-            att[:, i] = rshift_round(p @ v[:, i // GROUP], FA)
-        x = x + sw.lin(att.reshape(T, NQ * HD), f"L{li}.o")
-        h2 = rmsnorm_int(x, sw.mat(f"L{li}.ln2"), sw.fw[f"L{li}.ln2"])
+            att[:, i] = rshift_round(p @ v[:, i // cfg.group], FA)
+        x = x + sw.lin(att.reshape(T, cfg.n_heads * cfg.head_dim),
+                       f"L{li}.o")
+        h2 = rmsnorm_int(x, sw.mat(f"L{li}.ln2"), sw.fw[f"L{li}.ln2"], cfg)
         gate = sw.lin(h2, f"L{li}.gate")
         up = sw.lin(h2, f"L{li}.up")
         act = rshift_round(silu_int(gate) * up, FA)
         x = x + sw.lin(act, f"L{li}.down")
+        if getattr(sw, "release_each_layer", False):
+            # Audit mode: each weight is read once; drop pages per
+            # layer so peak RSS is ~one layer, not the whole block.
+            sw.release_pages()
         if np.abs(x).max() >= 2 ** 31:
             raise ValueError("residual int32 overflow")
     if head:
-        xf = rmsnorm_int(x, sw.mat("fn"), sw.fw["fn"])
+        xf = rmsnorm_int(x, sw.mat("fn"), sw.fw["fn"], sw.cfg)
         logits = sw.lin(xf, "lm")
         if segments:
             ends = np.cumsum(segments) - 1
@@ -450,14 +638,15 @@ def block_forward(sw, a, b, x, embed_tokens=None, head=False,
 
 
 # ---- interface codec -------------------------------------------------
-def iface_encode(x, bits=32):
+def iface_encode(x, bits=32, cfg=DEFAULT_CONFIG):
     """Residual (T,H) int64 -> wire bytes. bits=32 exact int32;
     bits=8/12: exact outlier dims + per-token power-of-two scale."""
     if bits == 32:
         return x.astype("<i4").tobytes()
     qmax = (1 << (bits - 1)) - 1
-    rest_mask = np.ones(H, bool)
-    rest_mask[EXACT_DIMS] = False
+    exact = list(cfg.exact_dims)
+    rest_mask = np.ones(cfg.hidden, bool)
+    rest_mask[exact] = False
     rest = x[:, rest_mask]
     mx = np.abs(rest).max(axis=1)
     e = np.maximum(0, np.ceil(np.log2(
@@ -466,35 +655,36 @@ def iface_encode(x, bits=32):
     assert np.abs(q).max() <= qmax
     dt = "<i1" if bits == 8 else "<i2"
     return (e.astype("<u1").tobytes()
-            + x[:, EXACT_DIMS].astype("<i4").tobytes()
+            + x[:, exact].astype("<i4").tobytes()
             + q.astype(dt).tobytes())
 
 
-def iface_decode(buf, T, bits=32):
+def iface_decode(buf, T, bits=32, cfg=DEFAULT_CONFIG):
     if bits == 32:
-        return np.frombuffer(buf, dtype="<i4").reshape(T, H).astype(np.int64)
-    rest_n = H - len(EXACT_DIMS)
+        return np.frombuffer(buf, dtype="<i4").reshape(T, cfg.hidden).astype(np.int64)
+    exact = list(cfg.exact_dims)
+    rest_n = cfg.hidden - len(exact)
     e = np.frombuffer(buf[:T], dtype="<u1").astype(np.int64)
     off = T
-    exact = np.frombuffer(buf[off:off + T * len(EXACT_DIMS) * 4],
-                          dtype="<i4").reshape(T, len(EXACT_DIMS))
-    off += T * len(EXACT_DIMS) * 4
+    exact_v = np.frombuffer(buf[off:off + T * len(exact) * 4],
+                          dtype="<i4").reshape(T, len(exact))
+    off += T * len(exact) * 4
     dt, sz = ("<i1", 1) if bits == 8 else ("<i2", 2)
     q = np.frombuffer(buf[off:off + T * rest_n * sz],
                       dtype=dt).reshape(T, rest_n).astype(np.int64)
-    x = np.empty((T, H), dtype=np.int64)
-    rest_mask = np.ones(H, bool)
-    rest_mask[EXACT_DIMS] = False
-    x[:, EXACT_DIMS] = exact
+    x = np.empty((T, cfg.hidden), dtype=np.int64)
+    rest_mask = np.ones(cfg.hidden, bool)
+    rest_mask[exact] = False
+    x[:, exact] = exact_v
     x[:, rest_mask] = q << e[:, None]
     return x
 
 
-def iface_bytes_per_token(bits):
+def iface_bytes_per_token(bits, cfg=DEFAULT_CONFIG):
     if bits == 32:
-        return H * 4
-    return 1 + len(EXACT_DIMS) * 4 + (H - len(EXACT_DIMS)) * (
-        1 if bits == 8 else 2)
+        return cfg.hidden * 4
+    return 1 + len(cfg.exact_dims) * 4 + \
+        (cfg.hidden - len(cfg.exact_dims)) * (1 if bits == 8 else 2)
 
 
 # ---- lossless wire compression: byte-plane split + entropy coding ----
@@ -582,7 +772,8 @@ def _planes_decomp(parts, count):
     return a.view("<i4").reshape(-1).astype(np.int64)
 
 
-def iface_encode_comp(x, bits=32, quality=5, try_all=False):
+def iface_encode_comp(x, bits=32, quality=5, try_all=False,
+                      cfg=DEFAULT_CONFIG):
     """Residual (T,H) -> compressed wire bytes (lossless).
     Default policy encodes ONE candidate (mode 2 for T==1, mode 4
     for T>1 -- chosen from measured boundary activations, see
@@ -590,7 +781,7 @@ def iface_encode_comp(x, bits=32, quality=5, try_all=False):
     shrink; try_all=True encodes every candidate and keeps the
     smallest (bench/offline use; encoder latency ~#candidates)."""
     brotli = _brotli()
-    raw = iface_encode(x, bits)
+    raw = iface_encode(x, bits, cfg)
     if brotli is None:
         return _COMP_MAGIC + bytes([0]) + struct.pack("<I", len(raw)) + raw
     T = x.shape[0]
@@ -610,9 +801,10 @@ def iface_encode_comp(x, bits=32, quality=5, try_all=False):
             cands.append((4, _planes_comp(
                 np.ascontiguousarray(x.T), brotli, quality)))
         elif mode == 5:
-            rest_n = H - len(EXACT_DIMS)
+            rest_n = cfg.hidden - len(cfg.exact_dims)
             qsz = rest_n * (1 if bits == 8 else 2)
-            head, exact_b, q_b = raw[:T], raw[T:T + T * 32], raw[T + T * 32:]
+            esz = T * len(cfg.exact_dims) * 4
+            head, exact_b, q_b = raw[:T], raw[T:T + esz], raw[T + esz:]
             assert len(q_b) == T * qsz
             exact = np.frombuffer(exact_b, dtype="<i4").astype(np.int64)
             parts = [brotli.compress(head, quality=quality)]
@@ -635,7 +827,7 @@ def iface_encode_comp(x, bits=32, quality=5, try_all=False):
     return best if len(best) < len(raw_frame) else raw_frame
 
 
-def iface_decode_comp(buf, T, bits=32):
+def iface_decode_comp(buf, T, bits=32, cfg=DEFAULT_CONFIG):
     """Inverse of iface_encode_comp -> residual (T,H) int64, exact."""
     # Validate everything the peer controls before allocating:
     # magic, mode, T/bits consistency, raw_len, section lengths
@@ -648,7 +840,7 @@ def iface_decode_comp(buf, T, bits=32):
     if mode not in (0, 1, 2, 3, 4, 5):
         raise ValueError(f"bad compression mode {mode}")
     raw_len = struct.unpack("<I", buf[5:9])[0]
-    if raw_len != iface_bytes_per_token(bits) * T:
+    if raw_len != iface_bytes_per_token(bits, cfg) * T:
         raise ValueError("compressed frame raw_len mismatch")
     if (mode in (2, 3, 4) and bits != 32) or (mode == 5 and bits == 32):
         raise ValueError("compression mode/bits mismatch")
@@ -667,20 +859,20 @@ def iface_decode_comp(buf, T, bits=32):
         parts.append(buf[off:off + ln])
         off += ln
     if mode == 0:
-        return iface_decode(parts[0], T, bits)
+        return iface_decode(parts[0], T, bits, cfg)
     brotli = _brotli()
     if brotli is None:
         raise ValueError("brotli required to decode compressed frame")
     if mode == 1:
         return iface_decode(_brotli_decomp_capped(parts[0], raw_len),
-                            T, bits)
+                            T, bits, cfg)
     if mode in (2, 3, 4):
-        flat = _planes_decomp(parts, T * H)
+        flat = _planes_decomp(parts, T * cfg.hidden)
         if mode == 2:
-            return flat.reshape(T, H)
+            return flat.reshape(T, cfg.hidden)
         if mode == 4:
-            return flat.reshape(H, T).T.copy()
-        d = flat.reshape(T, H)
+            return flat.reshape(cfg.hidden, T).T.copy()
+        d = flat.reshape(T, cfg.hidden)
         x = np.empty_like(d)
         x[0] = d[0]
         for t in range(1, T):  # xor-delta inverse (int32 semantics)
@@ -689,11 +881,12 @@ def iface_decode_comp(buf, T, bits=32):
         return x
     # mode 5: rebuild the exact iface payload, then decode it
     head = _brotli_decomp_capped(parts[0], T)
-    exact = _planes_decomp(parts[1:5], T * len(EXACT_DIMS))
-    q_b = _brotli_decomp_capped(parts[5], raw_len - T - T * 32)
+    exact = _planes_decomp(parts[1:5], T * len(cfg.exact_dims))
+    q_b = _brotli_decomp_capped(
+        parts[5], raw_len - T - T * len(cfg.exact_dims) * 4)
     raw = head + exact.astype("<i4").tobytes() + q_b
     assert len(raw) == raw_len
-    return iface_decode(raw, T, bits)
+    return iface_decode(raw, T, bits, cfg)
 
 
 def comp_available():
@@ -701,7 +894,7 @@ def comp_available():
     return _brotli() is not None
 
 
-def comp_encode_raw(raw, T, bits=32, quality=5):
+def comp_encode_raw(raw, T, bits=32, quality=5, cfg=DEFAULT_CONFIG):
     """Canonical iface bytes -> ALC1 frame, byte-preserving.
 
     Transport wiring must use this, not iface_encode_comp(decode):
@@ -712,11 +905,11 @@ def comp_encode_raw(raw, T, bits=32, quality=5):
     identity, so the plane modes are safe there."""
     if bits not in (8, 12, 32) or T <= 0:
         raise ValueError("bad T/bits for compressed frame")
-    if len(raw) != iface_bytes_per_token(bits) * T:
+    if len(raw) != iface_bytes_per_token(bits, cfg) * T:
         raise ValueError("raw iface length mismatch")
     if bits == 32:
-        return iface_encode_comp(iface_decode(raw, T, bits), bits,
-                                 quality=quality)
+        return iface_encode_comp(iface_decode(raw, T, bits, cfg), bits,
+                                 quality=quality, cfg=cfg)
     brotli = _brotli()
     def frame(mode, parts):
         hdr = _COMP_MAGIC + bytes([mode]) + struct.pack("<I", len(raw))
@@ -727,7 +920,8 @@ def comp_encode_raw(raw, T, bits=32, quality=5):
     if T == 1:
         cand = frame(1, [brotli.compress(raw, quality=quality)])
     else:
-        head, exact_b, q_b = raw[:T], raw[T:T + T * 32], raw[T + T * 32:]
+        esz = T * len(cfg.exact_dims) * 4
+        head, exact_b, q_b = raw[:T], raw[T:T + esz], raw[T + esz:]
         exact = np.frombuffer(exact_b, dtype="<i4").astype(np.int64)
         parts = [brotli.compress(head, quality=quality)]
         parts += _planes_comp(exact, brotli, quality)
@@ -737,13 +931,13 @@ def comp_encode_raw(raw, T, bits=32, quality=5):
     return cand if len(cand) < len(raw_frame) else raw_frame
 
 
-def comp_decode_raw(buf, T, bits=32):
+def comp_decode_raw(buf, T, bits=32, cfg=DEFAULT_CONFIG):
     """ALC1 frame -> canonical iface bytes exactly (inverse of
     comp_encode_raw; also accepts every iface_encode_comp frame).
     Same validation as iface_decode_comp."""
-    x = iface_decode_comp(buf, T, bits)
+    x = iface_decode_comp(buf, T, bits, cfg)
     if bits == 32:
-        return iface_encode(x, bits)
+        return iface_encode(x, bits, cfg)
     # bits 8/12: rebuild raw from sections, never re-quantize
     mode = buf[4]
     nsec = {0: 1, 1: 1, 5: 6}[mode]
@@ -757,11 +951,12 @@ def comp_decode_raw(buf, T, bits=32):
         return parts[0]
     if mode == 1:
         return _brotli_decomp_capped(
-            parts[0], iface_bytes_per_token(bits) * T)
+            parts[0], iface_bytes_per_token(bits, cfg) * T)
     head = _brotli_decomp_capped(parts[0], T)
-    exact = _planes_decomp(parts[1:5], T * len(EXACT_DIMS))
+    exact = _planes_decomp(parts[1:5], T * len(cfg.exact_dims))
     q_b = _brotli_decomp_capped(
-        parts[5], iface_bytes_per_token(bits) * T - T - T * 32)
+        parts[5], iface_bytes_per_token(bits, cfg) * T - T
+        - T * len(cfg.exact_dims) * 4)
     return head + exact.astype("<i4").tobytes() + q_b
 
 
@@ -829,8 +1024,9 @@ def reference_generate(sw, tokens, n_new, blocks=None, bits=32,
     hashes are over the canonical decoded iface bytes either way, so
     heads are identical with and without compression -- compression
     is transport-only and cannot fork verification."""
+    cfg = sw.cfg
     if blocks is None:
-        blocks = [(0, LAYERS)]
+        blocks = [(0, cfg.layers)]
     toks = list(tokens)
     heads = []
     for _step in range(n_new):
@@ -839,44 +1035,46 @@ def reference_generate(sw, tokens, n_new, blocks=None, bits=32,
         nxt = None
         for bi, (a, b) in enumerate(blocks):
             inp = (json.dumps(toks).encode() if bi == 0
-                   else iface_encode(x, bits))
+                   else iface_encode(x, bits, cfg))
             if bi == 0:
                 x = block_forward(sw, a, b, None, embed_tokens=toks)
             elif bi == len(blocks) - 1:
-                wire = iface_encode_comp(x, bits) if comp else inp
-                x_in = (iface_decode_comp(wire, len(toks), bits) if comp
-                        else iface_decode(inp, len(toks), bits))
+                wire = iface_encode_comp(x, bits, cfg=cfg) if comp else inp
+                x_in = (iface_decode_comp(wire, len(toks), bits, cfg) if comp
+                        else iface_decode(inp, len(toks), bits, cfg))
                 nxt, logits_b = block_forward(sw, a, b, x_in, head=True)
                 prev = block_hash(
                     prev, bi, inp, struct.pack("<q", nxt)
                     + bytes.fromhex(sha256_hex(logits_b)))
                 break
             else:
-                wire = iface_encode_comp(x, bits) if comp else inp
-                x_in = (iface_decode_comp(wire, len(toks), bits) if comp
-                        else iface_decode(inp, len(toks), bits))
+                wire = iface_encode_comp(x, bits, cfg=cfg) if comp else inp
+                x_in = (iface_decode_comp(wire, len(toks), bits, cfg) if comp
+                        else iface_decode(inp, len(toks), bits, cfg))
                 x = block_forward(sw, a, b, x_in)
-            prev = block_hash(prev, bi, inp, iface_encode(x, bits))
+            prev = block_hash(prev, bi, inp, iface_encode(x, bits, cfg))
         if len(blocks) == 1:
             # single block did embed+layers; head still needed
-            nxt, logits_b = block_forward(sw, LAYERS, LAYERS, x, head=True)
+            nxt, logits_b = block_forward(sw, cfg.layers, cfg.layers, x,
+                                      head=True)
             prev = block_hash(
-                prev, 1, iface_encode(x, bits), struct.pack("<q", nxt)
+                prev, 1, iface_encode(x, bits, cfg), struct.pack("<q", nxt)
                 + bytes.fromhex(sha256_hex(logits_b)))
         toks.append(nxt)
         heads.append(prev)
     return toks, heads
 
 
-def spec_announcement(man=None):
+def spec_announcement(man=None, cfg=DEFAULT_CONFIG):
     return {
-        "model": MODEL_NAME, "model_id": MODEL_ID,
+        "model": cfg.name, "model_id": MODEL_ID,
         "model_version": MODEL_VERSION,
         "spec_hash": (man or {}).get("spec_hash"),
-        "layers": LAYERS, "hidden": H, "fa": FA,
+        "layers": cfg.layers, "hidden": cfg.hidden, "fa": FA,
+        "config": cfg.to_dict(),
         "block_format": {
             "block_id": "index in pipeline",
-            "layer_range": "[a,b) of 24",
+            "layer_range": f"[a,b) of {cfg.layers}",
             "embed": "first block takes token ids, embeds locally",
             "head": "last block returns greedy next_token + logits hash",
             "interface_bits": [32, 12, 8],
@@ -889,7 +1087,7 @@ def spec_announcement(man=None):
                                 "(iface_encode_comp); lossless, hashes "
                                 "over canonical decoded iface bytes",
             "interface_bytes_per_token": {
-                str(b): iface_bytes_per_token(b) for b in (32, 12, 8)},
+                str(b): iface_bytes_per_token(b, cfg) for b in (32, 12, 8)},
             "input_hash": "sha256 of wire input bytes",
             "output_hash_chain": "H_i=sha256(H_{i-1}|block_id|"
                                  "sha256(input)|output_wire_bytes)",

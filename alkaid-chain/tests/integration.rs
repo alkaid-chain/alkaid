@@ -507,3 +507,88 @@ fn sfix_rpc_header_flood_closed() {
     let r = rpc_call(&addr, "alkaid_height", json!({})).unwrap();
     assert!(r["result"]["height"].is_number(), "{r}");
 }
+
+/// Regression (prod 2027-01-01): validator restarting hundreds of
+/// blocks behind deadlocked startup sync over unix sockets — page
+/// of BLOCK lines vs per-block VOTE replies filled both buffers.
+/// Both directions (pull via GETBLOCKS, push via HELLO) must
+/// complete a 300-block gap.
+#[test]
+fn large_gap_sync_no_deadlock() {
+    std::env::set_var("ALKAID_ALLOW_PRODUCE", "1");
+    let v = Keypair::dev("v");
+    let alloc = vec![(v.account(), AcuBalance::from_micro(100_000_000))];
+    let node_a = Arc::new(Mutex::new(Node::open(
+        tmpdir("gap-a"), vec![v.account()], alloc.clone(),
+        Some(v.clone())).unwrap()));
+    {
+        let mut a = node_a.lock().unwrap();
+        for _ in 0..300 { a.produce().unwrap(); }
+    }
+    let sock_a = format!("unix:{}/gap-a.sock",
+        std::env::temp_dir().display());
+    let a2 = node_a.clone(); let s2 = sock_a.clone();
+    std::thread::spawn(move || { let _ = serve_p2p(&s2, a2); });
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Pull: empty B syncs 300 blocks from A.
+    let node_b = Arc::new(Mutex::new(Node::open(
+        tmpdir("gap-b"), vec![v.account()], alloc.clone(),
+        Some(v.clone())).unwrap()));
+    sync_with_peer(&sock_a, &node_b).unwrap();
+    assert_eq!(node_b.lock().unwrap().chain.state.height, 300);
+
+    // Push: A syncs toward empty C; C asks GETBLOCKS, A pushes.
+    // Repeated rounds page through until C catches up.
+    let node_c = Arc::new(Mutex::new(Node::open(
+        tmpdir("gap-c"), vec![v.account()], alloc.clone(),
+        Some(v.clone())).unwrap()));
+    let sock_c = format!("unix:{}/gap-c.sock",
+        std::env::temp_dir().display());
+    let c2 = node_c.clone(); let s3 = sock_c.clone();
+    std::thread::spawn(move || { let _ = serve_p2p(&s3, c2); });
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..40 {
+        if node_c.lock().unwrap().chain.state.height >= 300 { break; }
+        sync_with_peer(&sock_c, &node_a).unwrap();
+    }
+    assert_eq!(node_c.lock().unwrap().chain.state.height, 300);
+}
+
+#[test]
+fn fast_sync_snapshot_fresh_node() {
+    // Fresh node (height 0) vs peer 2500 blocks ahead: gap exceeds
+    // FAST_SYNC_GAP, so sync must install the signed snapshot and
+    // then page the remainder -- not page 2500 blocks 16 at a time,
+    // and (prod case) not get stuck below the retained window.
+    let v = Keypair::dev("v"); let u = Keypair::dev("u");
+    let alloc = vec![(u.account(), AcuBalance::from_micro(1_000_000))];
+    let node_a = Arc::new(Mutex::new(Node::open(
+        tmpdir("fastsync-a"), vec![v.account()], alloc.clone(),
+        Some(v.clone())).unwrap()));
+    {
+        let mut a = node_a.lock().unwrap();
+        for _ in 0..2500 { a.produce().unwrap(); }
+        assert_eq!(a.chain.state.height, 2500);
+    }
+    let sock = format!("unix:{}/fastsync-a.sock",
+        std::env::temp_dir().display());
+    let a2 = node_a.clone(); let s2 = sock.clone();
+    std::thread::spawn(move || { let _ = serve_p2p(&s2, a2); });
+    std::thread::sleep(Duration::from_millis(300));
+    let dir_b = tmpdir("fastsync-b");
+    let node_b = Arc::new(Mutex::new(Node::open(
+        dir_b.clone(), vec![v.account()], alloc.clone(),
+        Some(v.clone())).unwrap()));
+    let t = std::time::Instant::now();
+    sync_with_peer(&sock, &node_b).unwrap();
+    let elapsed = t.elapsed();
+    assert_eq!(node_b.lock().unwrap().chain.state.height, 2500);
+    assert!(elapsed < Duration::from_secs(10),
+        "fast sync took {elapsed:?}");
+    // Snapshot persisted: restart recovers height without peer.
+    drop(node_b);
+    let n2 = Node::open(dir_b, vec![v.account()], alloc,
+        Some(v)).unwrap();
+    assert_eq!(n2.chain.state.height, 2500);
+}

@@ -49,6 +49,13 @@ impl PeerStream {
             PeerStream::Unix(s) => s.set_read_timeout(t),
         }
     }
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            PeerStream::Tcp(s) => s.set_write_timeout(t),
+            #[cfg(unix)]
+            PeerStream::Unix(s) => s.set_write_timeout(t),
+        }
+    }
 }
 
 impl Read for PeerStream {
@@ -345,6 +352,28 @@ impl Node {
         self.mempool.retain(|t| t.nonce >= state.nonce(&t.signer));
         self.maybe_vote();
         Ok(())
+    }
+
+    /// Fast-sync: install a peer's signed snapshot when the height
+    /// gap exceeds what retained-block paging can serve (peer keeps
+    /// only the last 10000 blocks; a fresh node at height 0 could
+    /// never catch a 425k chain by GETBLOCKS -- it paged through
+    /// blocks it could not accept, forever). Snapshot signature +
+    /// state_hash + conservation are verified by chain_from_snapshot
+    /// (signer must be in our configured validator set).
+    pub fn install_snapshot(&mut self, v: &Value) -> bool {
+        let validators = self.chain.validators.clone();
+        let Some(chain) = chain_from_snapshot(v, validators) else {
+            return false;
+        };
+        if chain.state.height <= self.chain.state.height {
+            return false;
+        }
+        self.chain = chain;
+        self.mempool.clear();
+        self.outbox_votes.clear();
+        self.note_tip();
+        self.write_snapshot().is_ok()
     }
 
     // ---- BFT finality (see bft.rs) ----
@@ -794,7 +823,14 @@ pub type SharedNode = Arc<Mutex<Node>>;
 /// connection cap, GETBLOCKS page size.
 pub const P2P_MAX_LINE: usize = 1_048_576;
 pub const P2P_MAX_CONN: usize = 32;
-pub const P2P_PAGE: usize = 100;
+/// Small page: a page of BLOCK lines plus the VOTE replies they
+/// trigger must fit socket buffers even before interleaved draining
+/// (prod 2027-01-01: page=100 over unix sockets deadlocked startup
+/// sync when a validator restarted hundreds of blocks behind).
+pub const P2P_PAGE: usize = 16;
+/// Height gap above which sync uses a signed snapshot instead of
+/// paging blocks 16 at a time (625+ round trips per 10k blocks).
+pub const FAST_SYNC_GAP: u64 = 2000;
 
 fn read_capped(reader: &mut BufReader<PeerStream>, line: &mut String) -> bool {
     line.clear();
@@ -805,7 +841,10 @@ fn read_capped(reader: &mut BufReader<PeerStream>, line: &mut String) -> bool {
 }
 
 fn handle_conn(stream: PeerStream, node: SharedNode) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // Write timeout: a peer that stops reading must not pin this
+    // thread in sendto forever (sync deadlock, prod 2027-01-01).
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
     let mut writer = stream;
     let mut line = String::new();
@@ -822,8 +861,34 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
                     let _ = writeln!(writer, "HEIGHT {my_h}");
                 }
             }
+            ["GETSNAPSHOT"] => {
+                let snap = {
+                    let n = node.lock().unwrap_or_else(|e| e.into_inner());
+                    let signer = n.keypair.as_ref()
+                        .filter(|kp| n.chain.validators.contains(&kp.account()));
+                    snapshot_json_signed(&n.chain, signer)
+                };
+                let hex = to_hex(serde_json::to_string(&snap)
+                    .unwrap_or_default().as_bytes());
+                if writeln!(writer, "SNAPSHOT {hex}").is_err() { break; }
+            }
             ["GETBLOCKS", from] => {
                 let from: u64 = from.parse().unwrap_or(1);
+                // Gap below retained window: block paging can never
+                // serve this; tell the peer to fast-sync a snapshot.
+                let gap = {
+                    let n = node.lock().unwrap_or_else(|e| e.into_inner());
+                    let oldest = n.chain.blocks.first()
+                        .map(|b| b.block.height).unwrap_or(0);
+                    if from < oldest && from <= n.chain.state.height {
+                        Some(oldest)
+                    } else { None }
+                };
+                if let Some(oldest) = gap {
+                    if writeln!(writer, "SNAPSHOT_REQUIRED {oldest}")
+                        .is_err() { break; }
+                    continue;
+                }
                 let blocks: Vec<String> = {
                     let n = node.lock().unwrap_or_else(|e| e.into_inner());
                     n.chain.blocks.iter()
@@ -832,8 +897,11 @@ fn handle_conn(stream: PeerStream, node: SharedNode) {
                         .map(|b| to_hex(&encode_signed_block(b)))
                         .collect()
                 };
-                for b in blocks { let _ = writeln!(writer, "BLOCK {b}"); }
-                let _ = writeln!(writer, "END");
+                let mut ok = true;
+                for b in blocks {
+                    if writeln!(writer, "BLOCK {b}").is_err() { ok = false; break; }
+                }
+                if !ok || writeln!(writer, "END").is_err() { break; }
             }
             ["BLOCK", hex] => {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
@@ -935,13 +1003,18 @@ pub fn serve_p2p(addr: &str, node: SharedNode) -> std::io::Result<()> {
 /// full reorg uses Chain::sync_from when peer chain diverges), push ours.
 pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
     let mut stream = PeerStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let my_h = node.lock().unwrap_or_else(|e| e.into_inner()).chain.state.height;
     writeln!(stream, "HELLO {my_h}")?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     let mut page_blocks = 0usize;
     let mut last_height = 0u64;
+    // Votes we cast while receiving a BLOCK page are held until END:
+    // writing them mid-page while the peer is still writing BLOCKs
+    // fills both socket buffers and deadlocks (prod 2027-01-01).
+    let mut deferred_votes: Vec<SignedVote> = Vec::new();
     // read replies until END or timeout-ish single response
     loop {
         if !read_capped(&mut reader, &mut line) { break; }
@@ -964,16 +1037,66 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
                         .take(P2P_PAGE)
                         .map(|b| to_hex(&encode_signed_block(b))).collect()
                 };
-                for b in blocks { writeln!(stream, "BLOCK {b}")?; }
+                // Interleaved drain: the peer replies VOTE..ENDVOTES
+                // per BLOCK. Read each reply before writing the next
+                // block so neither direction can fill its buffer
+                // while the other side is blocked writing.
+                for b in blocks {
+                    writeln!(stream, "BLOCK {b}")?;
+                    loop {
+                        if !read_capped(&mut reader, &mut line) { break; }
+                        let p: Vec<&str> = line.trim().splitn(2, ' ').collect();
+                        match p.as_slice() {
+                            ["VOTE", hex] => {
+                                if let Some(sv) = from_hex(hex)
+                                    .and_then(|x| decode_vote(&x)) {
+                                    let mut n = node.lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let _ = n.add_vote(sv);
+                                    deferred_votes
+                                        .extend(n.take_outbox_votes());
+                                }
+                            }
+                            ["ENDVOTES"] => break,
+                            _ => break,
+                        }
+                    }
+                }
+                for sv in deferred_votes.drain(..) {
+                    let _ = writeln!(stream, "VOTE {}",
+                        to_hex(&encode_vote(&sv)));
+                }
                 break;
             }
             ["HEIGHT", h] => {
                 let peer_h: u64 = h.parse().unwrap_or(0);
                 if peer_h > my_h {
-                    writeln!(stream, "GETBLOCKS {}", my_h + 1)?;
+                    if peer_h - my_h > FAST_SYNC_GAP {
+                        writeln!(stream, "GETSNAPSHOT")?;
+                    } else {
+                        writeln!(stream, "GETBLOCKS {}", my_h + 1)?;
+                    }
                     continue;
                 }
                 break;
+            }
+            ["SNAPSHOT_REQUIRED", _] => {
+                writeln!(stream, "GETSNAPSHOT")?;
+                continue;
+            }
+            ["SNAPSHOT", hex] => {
+                let installed = from_hex(hex)
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .map(|v| node.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .install_snapshot(&v))
+                    .unwrap_or(false);
+                if !installed { break; }
+                let h = node.lock().unwrap_or_else(|e| e.into_inner())
+                    .chain.state.height;
+                writeln!(stream, "GETBLOCKS {}", h + 1)?;
+                continue;
             }
             ["BLOCK", hex] => {
                 if let Some(sb) = from_hex(hex).and_then(|b| decode_signed_block(&b)) {
@@ -981,22 +1104,23 @@ pub fn sync_with_peer(addr: &str, node: &SharedNode) -> std::io::Result<()> {
                     page_blocks += 1;
                     let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.accept(sb);
-                    for sv in n.take_outbox_votes() {
-                        let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&sv)));
-                    }
+                    deferred_votes.extend(n.take_outbox_votes());
                 }
             }
             ["VOTE", hex] => {
                 if let Some(sv) = from_hex(hex).and_then(|b| decode_vote(&b)) {
                     let mut n = node.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = n.add_vote(sv);
-                    for out in n.take_outbox_votes() {
-                        let _ = writeln!(stream, "VOTE {}", to_hex(&encode_vote(&out)));
-                    }
+                    deferred_votes.extend(n.take_outbox_votes());
                 }
             }
             ["ENDVOTES"] => continue,
             ["END"] => {
+                // Page done: now it is safe to write our votes; the
+                // peer's replies are read by this same loop.
+                for sv in deferred_votes.drain(..) {
+                    writeln!(stream, "VOTE {}", to_hex(&encode_vote(&sv)))?;
+                }
                 // M2 paging: full page -> request next page.
                 if page_blocks >= P2P_PAGE && last_height > 0 {
                     page_blocks = 0;
@@ -1039,15 +1163,18 @@ fn read_vote_replies(s: &PeerStream) -> Vec<SignedVote> {
 
 pub fn gossip_block(addr: &str, sb: &SignedBlock) -> std::io::Result<Vec<SignedVote>> {
     let mut s = PeerStream::connect(addr)?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     writeln!(s, "BLOCK {}", to_hex(&encode_signed_block(sb)))?;
     Ok(read_vote_replies(&s))
 }
 pub fn gossip_tx(addr: &str, stx: &SignedTx) -> std::io::Result<()> {
     let mut s = PeerStream::connect(addr)?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     writeln!(s, "TX {}", to_hex(&encode_signed_tx(stx)))
 }
 pub fn gossip_vote(addr: &str, sv: &SignedVote) -> std::io::Result<Vec<SignedVote>> {
     let mut s = PeerStream::connect(addr)?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     writeln!(s, "VOTE {}", to_hex(&encode_vote(sv)))?;
     Ok(read_vote_replies(&s))
 }

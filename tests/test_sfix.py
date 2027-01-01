@@ -1,4 +1,4 @@
-"""S-fix attack regressions (IMPROVEMENTS.md 1,5,6,7,8 + client 1).
+"""S-fix attack regressions (IMPROVEMENTS.md 1,6,7,8 + client 1; 5 was whole-model probe, removed 2027-01-01).
 Each test reproduces the original attack and asserts it is blocked.
 """
 import json, os, sys, threading, urllib.error, urllib.request
@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.pop("CIN_ALLOW_PRIVATE_ENDPOINT", None)
 os.environ.pop("CIN_ALLOW_LEGACY_MINER", None)
 import cin.gateway as gw
-from cin.core import Network, Miner
 from cin.chain import count_tokens
 from cin.netguard import validate_public_endpoint
 from cin.shard_gateway import ShardBook
@@ -51,26 +50,6 @@ def test_1_submitter_cannot_lower_audit_or_pick_seed():
         [c2.rng.random() for _ in range(3)]
 
 
-def test_5_probe_completion_requires_assignment():
-    gw.net = Network(audit_rate=0.0001)
-    gw.configure(miner_tokens={}, require_token=False)
-    srv, base = _serve()
-    try:
-        gw.net.register(Miner("owner-miner", "alice", "mock", 24, [MODEL]))
-        gw.net.register(Miner("attacker", "mallory", "mock", 24, [MODEL]))
-        t = gw.net.submit("bob", MODEL, "probe-prompt")
-        t.kind = "probe"
-        t.assignments = {"owner-miner": 9999999999}
-        t.status = "assigned"
-        code, r = _call(base, "/miner/complete",
-                        {"miner_id": "attacker", "task_id": t.id,
-                         "text": "seed-echo", "out_tokens": 1})
-        assert code == 403, (code, r)
-        assert t.status == "assigned"  # not passed by attacker
-    finally:
-        srv.shutdown()
-
-
 def test_6_token_counting_not_chars():
     prompt = "hello world this is a fairly ordinary english prompt " * 10
     n = count_tokens(prompt)
@@ -81,19 +60,15 @@ def test_6_token_counting_not_chars():
 
 
 def test_7_public_interfaces_desensitized_and_legacy_off():
-    gw.net = Network(audit_rate=0.0001)
     gw.configure(miner_tokens={}, require_token=True)
     srv, base = _serve()
     try:
-        gw.net.register(Miner("legacy", "carol", "mock", 24, [MODEL]))
-        gw.net.ledger.credit("carol", 123, "seed")
-        # legacy unbound miner: knowing miner_id no longer polls
+        # whole-model miner endpoints are gone entirely
         code, _ = _call(base, "/miner/poll?miner_id=legacy")
-        assert code == 401, code
-        # stats: no balance leak
+        assert code == 404, code
+        # stats: no balance/bond leak
         code, s = _call(base, "/stats")
         assert code == 200
-        assert all("balance" not in m for m in s["miners"]), s["miners"]
         assert all("bond_micro" not in m and "bond_contract_id" not in m
                    for m in s.get("shard_miners", []))
         # shard job: unauthenticated read refused
@@ -106,7 +81,7 @@ def test_7_public_interfaces_desensitized_and_legacy_off():
     b = ShardBook(reference_cache="/nonexistent")
     b.register("m0", "o0", [[0, 24]], True, True)
     job = b.submit([1, 2], 1, [[0, 24]], audit_rate=0)
-    b.complete(job.assigned[0], job.id, 0, 0, next_token=7,
+    b.complete(job.assigned[0], job.id, 0, 0, next_token=3,
                logits_hash="ab" * 32)
     pub = b.public_job(job)
     assert pub["records"] and all(

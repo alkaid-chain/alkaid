@@ -227,6 +227,7 @@ class ShardBook:
         if self._ref is None and self._ref_cache and os.path.exists(
                 os.path.join(self._ref_cache, "manifest.json")):
             self._ref = S.ShardWeights(self._ref_cache)
+            self._ref.release_each_layer = True  # RSS slimming
         return self._ref
 
     def get_tokenizer(self):
@@ -1046,6 +1047,16 @@ class ShardBook:
             err = None
         except Exception as e:  # recompute failure != miner cheat
             ok, err = None, str(e)[:200]
+        finally:
+            # Audit touched a whole block of mmap weights; drop the
+            # resident pages so gateway RSS stays bounded (<512MB
+            # target) instead of pinning the full shard cache.
+            try:
+                ref = self._ref
+                if ref is not None:
+                    ref.release_pages()
+            except Exception:
+                pass
         with self.lock:
             info = job.pending_audits.pop((rec["step"],
                                            rec["block_idx"]), None)

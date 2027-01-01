@@ -53,15 +53,16 @@ hashes, and a single flipped bit is always caught.
   spec, verification, and settlement rules. Language, kernels, hardware,
   and optimization compete freely — the Bitcoin path.
 
-Two miner tiers: reserved leases buy determinism (SLA deductions, bonds
-really locked on-chain), spot work eats idle capacity (zero-stake start,
-income auto-tops stake). See `doc/LEASE.md`.
+One miner form: integer matrix blocks. Subnets register paid task
+templates (inference / training / rendering / scientific compute);
+buyers supply the instance data, miners run uniform verified blocks.
+Zero-stake spot start, income auto-tops stake. See `doc/SUBNET.md`.
+(The whole-model / lease route was removed 2027-01-01.)
 
 ## Status (honest labeling)
 
 Testnet running (launched 2026-12-27). Done: chain and wallet, gateway
-auto-escrow settlement, reserved/spot tiers with anti-Sybil simultaneous
-probes, on-chain bond locking/slashing, shard miners with gateway pipeline
+auto-escrow settlement, on-chain bond locking/slashing, shard miners with gateway pipeline
 assembly, end-to-end cheat detection and slashing, red-team audit and fixes
 (`doc/REDTEAM.md`), formal proofs of chain rules and gateway (`formal/`,
 in progress).

@@ -1,5 +1,9 @@
 CC ?= gcc
-CFLAGS ?= -O3 -march=native -fopenmp -Wall -Wextra -Wno-unused-parameter
+# Arch selection: AVX512-VNNI fast kernel when the CPU has it,
+# AVX2 kernel otherwise (bit-identical output, slower), scalar
+# fallback on anything else. Override with ARCH_FLAGS=... if needed.
+ARCH_FLAGS ?= $(shell grep -qm1 avx512_vnni /proc/cpuinfo 2>/dev/null && echo -march=native || (grep -qm1 ' avx2 ' /proc/cpuinfo 2>/dev/null && echo -mavx2 || echo -march=x86-64))
+CFLAGS ?= -O3 $(ARCH_FLAGS) -fopenmp -Wall -Wextra -Wno-unused-parameter
 DNNL_DIR ?= third_party/onednn
 all: shard_c bench_kernels
 shard_c: shard_c.c luts.h

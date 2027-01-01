@@ -298,7 +298,12 @@ pub fn serve_rpc(addr: &str, node: SharedNode) -> std::io::Result<()> {
                 }
                 let resp = handle_rpc(&n, &req).to_string();
                 if is_post {
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}", resp.len(), resp);
+                    // Single assembled write_all + graceful FIN: forwarding
+                        // layers intermittently truncated multi-fragment writes
+                        // under concurrency (2027-01-01 public-port repro).
+                        let out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", resp.len(), resp);
+                        let _ = s.write_all(out.as_bytes());
+                        let _ = s.shutdown(std::net::Shutdown::Write);
                 } else {
                     let _ = writeln!(s, "{resp}");
                 }

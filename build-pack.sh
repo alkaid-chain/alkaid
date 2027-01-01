@@ -25,7 +25,7 @@ mkdir -p "$PACK/cin" "$PACK/shard-c"
 cp cin/*.py "$PACK/cin/"
 cp shard-c/shard_c.c shard-c/luts.h shard-c/Makefile \
    shard-c/README.md shard-c/gen_luts.py "$PACK/shard-c/"
-cp install.sh MINER-README.md CLIENT-README.md LEASE.md PRICING.md \
+cp install.sh MINER-README.md CLIENT-README.md \
    miner.example.json client.example.json "$PACK/"
 # BUILD-WALLET.md lives only in the pack historically; keep it if present in git-less tree
 [ -f BUILD-WALLET.md ] && cp BUILD-WALLET.md "$PACK/" || true

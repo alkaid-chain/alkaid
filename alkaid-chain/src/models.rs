@@ -87,6 +87,14 @@ pub const CATALOG: &[CatalogEntry] = &[
       "主干 35B 激活约 3B +20B N-gram PLE +2B MTP，HF 总计 56.8B，1M 上下文，256 专家选 8+共享"),
     e(31, "qwen4-35b-a3b-fp8", "Qwen4", 56_823_261_843, 53, 2,
       "同上 FP8 权重版；精度档只记录，C_ref 不缩放"),
+    // ---- 2027-01-01 新增：开源旗舰（元数据注册，权重切分规范后续；
+    // weights_hash 为 sha256(名) 占位，待真实 checkpoint 哈希）----
+    e(40, "deepseek-v4.1-flash", "DeepSeek", 552_000_000_000, 29, 1,
+      "552B 骨干 MoE，生成激活 16B（读入 8B），MIT 开源，1M 上下文；Engram 196B 查表不计 FLOPs"),
+    e(41, "glm-5.4", "GLM", 754_000_000_000, 53, 1,
+      "754B Loop Transformer MoE，激活约 40B，2026-12-23 开源权重，1M 上下文"),
+    e(42, "kimi-k3.1-pro", "Kimi", 2_800_000_000_000, 37, 1,
+      "2.8T MoE，激活 104B，开源权重，1M 上下文"),
 ];
 
 pub fn by_name(name: &str) -> Option<&'static CatalogEntry> {

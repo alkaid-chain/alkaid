@@ -8,5 +8,5 @@
 骨架与正常 Web3 链一致：干活、活可验证、按活发钱、作恶罚没——只是活从算哈希
 换成算推理（有用工作证明）。规范定死，实现与硬件由生态自优化。
 
-细节：整租/活期见 LEASE.md，矿工见 MINER-README.md，安全审计见 REDTEAM.md，
+细节：子网模板见 SUBNET.md，矿工见 MINER-README.md，安全审计见 REDTEAM.md，
 整数分片规范与实验见 shard-spec/。
