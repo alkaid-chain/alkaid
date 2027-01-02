@@ -1,0 +1,6 @@
+{"messages": [{"role": "user", "content": "摇光是什么?"}, {"role": "assistant", "content": "摇光 Alkaid 是超算网,闲置硬件领整数矩阵块,结果逐比特审计,按真实订单结算。\n"}]}
+{"messages": [{"role": "user", "content": "矿工怎么赚钱?"}, {"role": "assistant", "content": "零发行,没有区块奖励。收入只来自真实付费订单,没订单就没收入。\n"}]}
+{"messages": [{"role": "user", "content": "验证怎么做?"}, {"role": "assistant", "content": "整数规范定死运算,同输入任何机器逐比特一致,抽查重算比哈希,改一比特必检出。\n"}]}
+{"messages": [{"role": "user", "content": "ACU 是什么?"}, {"role": "assistant", "content": "ACU 是摇光自己的货币,独立计价无锚定,不承诺兑换价。\n"}]}
+{"prompt": "训练租户第一档是", "completion": "LoRA SFT:基座冻结,只训低秩适配器,通讯小,审计复用整数规范。\n"}
+{"prompt": "文档应该怎么写?", "completion": "按角色给路径:买家第一次调用,矿工第一次挖到,开发者第一次注册,每步可运行。\n"}

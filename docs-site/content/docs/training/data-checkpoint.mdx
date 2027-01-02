@@ -1,0 +1,18 @@
+---
+title: 数据与 checkpoint
+description: 字节级数据、掩码、确定性与 checkpoint 格式
+---
+
+- **字节级**：任意 UTF-8 文本直接训，不需要 tokenizer；中文一字三字节，样本按字节展开、teacher forcing。
+- **掩码**：只有 completion / assistant 字节是目标，prompt 字节永不进 loss。
+- **数据承诺**：数据文件 SHA256 写进 checkpoint 元数据，换一份数据审计立刻对不上。
+- **checkpoint**：JSON，含 A/B 矩阵、秩、标度、轨迹哈希与最终哈希；加载时先验哈希，改 1 bit 直接拒绝。
+- **确定性**：数据顺序是定死的 LCG 洗牌，初始化是定死的 LCG，更新全程整数——同输入在任何机器上跑出逐比特相同的 checkpoint。
+
+```bash
+python3 lora_sft.py generate \
+  --ckpt lora-checkpoint.json \
+  --prompt "摇光是什么?"
+```
+
+生成是贪心解码。当前原型生成质量不可用，这条命令的用途是验证 checkpoint 能被加载和执行。

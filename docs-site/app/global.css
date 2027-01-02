@@ -1,0 +1,21 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+:root {
+  --color-fd-primary: oklch(0.72 0.14 82);
+  --color-fd-ring: oklch(0.72 0.14 82);
+}
+.dark {
+  --color-fd-primary: oklch(0.82 0.13 86);
+  --color-fd-ring: oklch(0.82 0.13 86);
+}

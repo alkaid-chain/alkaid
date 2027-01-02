@@ -1,0 +1,47 @@
+---
+title: LoRA SFT 快速开始
+description: 本地原型 v0.1 — 整数 LoRA 训练、审计与实测数字
+---
+
+整数 LoRA 训练循环：字节级数据、prompt 掩码、定点更新、checkpoint、审计重算。当前冻结基座是种子定义的替身编码器，接口是「激活进、logits 出」——下一步换成分片流水线的真实隐藏状态。在那之前，它证明的是训练/审计/数据管线，不是模型质量。
+
+## 1. 准备数据
+
+JSONL，一行一条。两种格式都认，assistant 部分才是训练目标，prompt 只做上下文（掩码）：
+
+```json
+{"messages": [{"role": "user", "content": "摇光是什么?"},
+              {"role": "assistant", "content": "摇光 Alkaid 是超算网……\n"}]}
+{"prompt": "训练租户第一档是", "completion": "LoRA SFT……\n"}
+```
+
+## 2. 训练
+
+```bash
+python3 lora_sft.py train \
+  --data sft.example.jsonl \
+  --out lora-checkpoint.json \
+  --steps 1800
+```
+
+## 3. 审计（任何人可重算）
+
+```bash
+python3 lora_sft.py audit \
+  --data sft.example.jsonl \
+  --ckpt lora-checkpoint.json
+# {"data_match": true, "trajectory_match": true,
+#  "final_hash_match": true, "audit": "PASS"}
+```
+
+## 实测数字（示例数据，566 个字节样本）
+
+| 指标 | 训练前 | 1800 步后 |
+| --- | --- | --- |
+| Loss（字节级交叉熵） | 5.580 | **3.873** |
+| 困惑度 | 265.1 | **48.1** |
+| 字节准确率 | 0.0% | 7.6% |
+
+<Callout type="error" title="诚实注记">
+字节准确率低、生成文本还不可用，因为冻结基座是随机替身、没有语言知识。loss 曲线证明整数更新在学；质量要等接上真实分片隐藏状态。谁拿这组数字宣传「摇光能训模型了」，谁就是在骗你——包括我们自己。
+</Callout>
