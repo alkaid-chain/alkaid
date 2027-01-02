@@ -5,7 +5,9 @@ const withMDX = createMDX();
 /** @type {import('next').NextConfig} */
 const config = {
   output: 'export',
+  basePath: process.env.BASE_PATH || '',
   reactStrictMode: true,
+  trailingSlash: true,
 };
 
 export default withMDX(config);

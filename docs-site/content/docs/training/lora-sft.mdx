@@ -1,9 +1,9 @@
 ---
 title: LoRA SFT 快速开始
-description: 本地原型 v0.1 — 整数 LoRA 训练、审计与实测数字
+description: 本地原型 v0.2 — 真实分片隐藏状态上的整数 LoRA 训练
 ---
 
-整数 LoRA 训练循环：字节级数据、prompt 掩码、定点更新、checkpoint、审计重算。当前冻结基座是种子定义的替身编码器，接口是「激活进、logits 出」——下一步换成分片流水线的真实隐藏状态。在那之前，它证明的是训练/审计/数据管线，不是模型质量。
+整数 LoRA 训练循环：字节级数据、prompt 掩码、定点更新、checkpoint、审计重算。v0.2 已接真实分片隐藏状态：MiniCPM5-1B 整数流水线（C 引擎，0:24 层）产出残差流，最终 RMSNorm 后冻结特征，LoRA 适配器加在 lm_head 上。网关训练任务与链上结算仍未接。
 
 ## 1. 准备数据
 
@@ -44,4 +44,24 @@ python3 lora_sft.py audit \
 
 <Callout type="error" title="诚实注记">
 字节准确率低、生成文本还不可用，因为冻结基座是随机替身、没有语言知识。loss 曲线证明整数更新在学；质量要等接上真实分片隐藏状态。谁拿这组数字宣传「摇光能训模型了」，谁就是在骗你——包括我们自己。
+</Callout>
+
+## 真实隐藏状态实测（v0.2，2027-01-02）
+
+示例数据经真实 tokenizer 切分，141 个 completion token 样本，特征维 1536，词表 130560。特征哈希与轨迹哈希进承诺，审计重跑三项全过。
+
+| 指标 | 训练前 | 1800 步后 |
+| --- | --- | --- |
+| Loss（token 交叉熵，训练集） | 6.303 | **3.023** |
+| 困惑度 | 546.0 | **20.6** |
+| Token 准确率 | 12.8% | **58.2%** |
+
+```bash
+python3 real_hidden_lora.py extract --data sft.example.jsonl --out features.npz
+python3 real_hidden_lora.py train --features features.npz --steps 1800
+python3 real_hidden_lora.py audit --features features.npz --adapter real-lora-adapter.npz
+```
+
+<Callout type="warn" title="读数边界">
+这是 6 条示例的训练集指标，含记忆成分，不是泛化能力证明。特征提取每条样本要跑一遍完整分片流水线；网关调度、矿工分发与链上结算接线是下一步。
 </Callout>

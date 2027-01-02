@@ -143,6 +143,7 @@ class Adapter:
 
 
 def evaluate(feats, base_logits, targets, adapter):
+    feats = np.clip(feats, -8 * S, 8 * S)
     total, correct = 0.0, 0
     for i in range(len(targets)):
         delta, _ = adapter.delta(feats[i].astype(np.int64))
@@ -156,7 +157,8 @@ def evaluate(feats, base_logits, targets, adapter):
 
 
 def train(feats, base_logits, targets, steps=900, seed=7,
-          lr_num=1, lr_den=256):
+          lr_num=1, lr_den=16):
+    feats = np.clip(feats, -8 * S, 8 * S)  # outlier dims clipped, spec-defined
     dim, vocab = feats.shape[1], base_logits.shape[1]
     adapter = Adapter(dim, vocab, seed=seed)
     vel_a = np.zeros_like(adapter.A)
@@ -179,11 +181,11 @@ def train(feats, base_logits, targets, steps=900, seed=7,
             probs = softmax_int(logits)
             dlogits = probs.copy()
             dlogits[targets[k]] -= S
-            grad_b = trunc_div(np.outer(dlogits, hidden) * ALPHA,
-                               S * adapter.rank)
+            grad_b = np.clip(trunc_div(np.outer(dlogits, hidden) * ALPHA,
+                               S * adapter.rank), -32, 32)
             dhidden = trunc_div((adapter.B.T @ dlogits) * ALPHA,
                                 S * adapter.rank)
-            grad_a = trunc_div(np.outer(dhidden, x), S)
+            grad_a = np.clip(trunc_div(np.outer(dhidden, x), S), -32, 32)
             vel_b = trunc_div(9 * vel_b, 10) + grad_b
             vel_a = trunc_div(9 * vel_a, 10) + grad_a
             adapter.B -= trunc_div(lr_num * vel_b, lr_den)
@@ -208,7 +210,7 @@ def main():
     t.add_argument("--features", required=True)
     t.add_argument("--out", default="real-lora-adapter.npz")
     t.add_argument("--steps", type=int, default=900)
-    t.add_argument("--lr-den", type=int, default=256)
+    t.add_argument("--lr-den", type=int, default=16)
     a = sub.add_parser("audit")
     a.add_argument("--features", required=True)
     a.add_argument("--adapter", required=True)
